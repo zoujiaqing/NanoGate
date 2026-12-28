@@ -1,5 +1,5 @@
 -- psql -X -q -v ON_ERROR_STOP=1 -v start_ms=... -v end_ms=... -f scripts/settlement-audit.sql
--- Finance V006 + gateway V036. Read-only, UTC epoch milliseconds, half-open interval. No names, keys or account IDs.
+-- Finance V006–V013 + gateway V036–V040. Read-only, UTC epoch milliseconds, half-open interval. No names, keys or account IDs.
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '20s';
 SET LOCAL lock_timeout = '1s';

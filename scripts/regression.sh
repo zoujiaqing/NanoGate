@@ -20,6 +20,7 @@ export EVENT_DB_URI="postgresql://$PGUSER:$PGPASS@$PGHOST:$PGPORT/postgres"
 ( cd netonapi-backend && ./gradlew "$@" -Pneton.database.driver=postgres macosArm64Test :application:linkDebugExecutableMacosArm64 :module-infra:postgresContractTest )
 python3 harness/test_release.py
 python3 harness/test_legacy_billing.py
+bash scripts/test-finance-contract.sh
 for product in netonapi-frontend netonapi-client; do
     ( cd "$product" && pnpm install --frozen-lockfile && pnpm typecheck && pnpm build )
 done

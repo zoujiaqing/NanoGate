@@ -19,7 +19,7 @@
 
 从 gateway V035 的 57 项基线升级时，先备份、排空在途请求、停止旧服务，再运行新版的 `migrate up` 和 `migrate verify`。后端模块为 `module-finance`，管理端为 `front-finance`，用户端沿用上游的 `client-payment`。旧 API、`pay:*` 权限和数据库迁移标识 `payment` 保持兼容。请勿手工重命名迁移记录。
 
-1. 旧库和新库均先执行至 payment V003 和 gateway V035，保留旧 SQL 校验和。随后 payment V004/V005 更新财务菜单和钱包页面，V006 将表原地改名为 `finance_*`，gateway V036 更新分次退款函数。V036 完成后共 61 项。1.1.0 继续应用 gateway V037 新建媒体费率、任务表和索引，共 62 项。1.2.0 再应用 V038 扩展渠道能力字段，V039 保存 Wan 图片任务结果与到期时间，共 64 项。V040 新增可灵规格费率，共 65 项。见[升级、回退和模型配置](netonapi-backend/docs/releases/1.2.0.md)。
+1. 旧库和新库均先执行至 payment V003 和 gateway V035，保留旧 SQL 校验和。随后 payment V004/V005 更新财务菜单和钱包页面，V006 将表原地改名为 `finance_*`，gateway V036 更新分次退款函数。V036 完成后共 61 项。1.1.0 继续应用 gateway V037 新建媒体费率、任务表和索引，共 62 项。1.2.0 再应用 V038 扩展渠道能力字段，V039 保存 Wan 图片任务结果与到期时间，共 64 项。V040 新增可灵规格费率，与 Finance V006 合计 65 项。Finance V007–V013 再增加 7 项，当前合计 72 项。见[升级、回退和模型配置](netonapi-backend/docs/releases/1.2.0.md)。
 2. 对照升级前的记录核对账户余额、预留、Key 用量及流水。新版 `scripts/settlement-audit.sql` 用于 Finance 库。仍在使用 gateway V035 的环境需使用同版脚本。新旧后端不得混跑，回滚须配套恢复切换前的数据库和程序。
 3. 在实际部署的 `config/application.conf` 中同步 `[finance]` 开关，保留 `enabled=true`、`billing=true`。本项目默认关闭红包和个人转账。手动入账无需启用任何支付渠道。上线前复核财务和只读角色的菜单、页面及接口权限。
 4. 两个已编译的本机 PostgreSQL 版本可通过 `./scripts/test-finance-upgrade.sh /绝对路径/V035可执行文件 /绝对路径/Finance可执行文件` 验证升级、重复迁移和分次退款。脚本只使用临时 PostgreSQL 集群。
@@ -227,32 +227,13 @@ API 客户端（OpenAI / Anthropic / Gemini SDK）的 base URL 用 `8888`（生�
 | `PAY_NOTIFY_BASE`（`NETONAPI_PAY_NOTIFY_BASE`） | 后端对外的 origin，即反向代理那个。渠道服务器要能从它打到 `{基址}/app/pay/channel-notify/{渠道码}` |
 | `PAY_RETURN_URL`（`NETONAPI_PAY_RETURN_URL`） | 用户付完跳回的控制台页面，例如 `https://example.com/console/payment/billing`（控制台在 `/console` 下） |
 
-**两项留空都不会让支付失败**，但各自退化一处，互不牵连：
+Finance V013 的支付宝和微信 H5 渠道要求可用的 HTTPS 回调及完整商户配置。未满足条件的渠道不出现在用户收银台，直接提交会返回 HTTP 400 和 `PAY_CHANNEL_UNAVAILABLE`。跳转地址只控制付款后的返回页面，不能替代回调。使用后台手工充值时可保持真实渠道关闭。
 
-- `PAY_NOTIFY_BASE` 空 → 渠道不主动回调，到账靠 `pay-order-reconcile` 定时任务主动查单兜底
-  （`*/10 * * * *`，默认启用）。延迟是**十来分钟**而不是整十分钟：任务十分钟一轮，且刚下单
-  2 分钟内的单会被跳过（那时用户可能还在付款页上，查了也只会得到「未支付」，白费一次渠道调用）。
-- `PAY_RETURN_URL` 空 → 用户付完停在渠道自己的页面上回不来，控制台那套「跳出去 → 回来看到
-  已到账」的体验不成立。**这一项与渠道回不回调无关**，别把它当成到账问题去查。
+检查启动日志 `payment.callback-url`，核对外网路由和 HTTPS 可达性。已配置的地址仍可能被网关、防火墙或反向代理拦截。保留 `pay-order-reconcile` 任务以处理历史待支付单和回调延迟。订单查单返回 `WAITING` 时不得先行入账。
 
-启动日志里这两行各说各的后果（logger `payment.callback-url`），不会互相借词。
+### 退款复核和升级
 
-**停用对账任务前先配回调基址**：`pay-order-reconcile` 在后台定时任务页可以停用（`infra_jobs` 是运行期
-调度真源，代码 `@Job` 只定义 handler）。它被停用、而 `PAY_NOTIFY_BASE` 又没配的话，两条到账路径
-同时断掉 —— **钱会到账，额度永远不发**：用户只看到「付了钱没额度」，运维只看到订单一直待支付，
-两边都看不出原因。启动时会为这个组合打一行 ERROR 点名是哪两条；但它**只在启动时查一次**，
-运行期在后台停用不会重新检查 —— 所以停用那个任务前，先确认回调基址已经配了。
-
-**回调与跳转地址必须是公网可达的地址**，别填容器内部地址（`http://localhost:8800`、`http://netonapi:8800`）：本地跑得通，
-上线后一律回调失败，而失败发生在渠道那一侧 —— 你的日志里只会看到订单一直是待支付。
-
-漏写 `https://` 之类的非法值**不会**被静默当成没配：按未配置处理并记 ERROR。
-理由是两者后果不同：没配只是慢十来分钟，而一个不带 scheme 的地址会被渠道判成非法参数，
-那是**连单都下不了**。
-
-生效值与状态在启动日志里（INFO=已生效 / WARN=未配置 / ERROR=配置非法或两条到账路径全断）：
-`grep "payment.callback-url"`。回调地址与路由共用同一个常量（`channel/PayNotifyRoute.kt`），
-所以「发出去的地址」与「实际注册的路由」不可能各说各话。
+退款申请受理后，使用管理端退款查单或等待后台同步。按商户退款号重查原记录，避免另建一笔退款。网关额度按已确认的退款累计金额扣回。全额退款前支付单和充值单仍可显示已支付。使用 [Finance V013 核对说明](docs/finance-v013.md) 验证流水、升级和回退条件。
 
 ### 邀请奖励：`INVITE_REWARD_INVITER` / `INVITE_REWARD_INVITEE`
 
@@ -352,7 +333,7 @@ OpenAI 形状的错误原样塞给 Anthropic SDK）。
 - [ ] 要收钱就设 `QUOTA_PER_PRICE_UNIT`：**不设则在线充值不开通**（充值页提示联系客户经理，下单 503 `RECHARGE_UNAVAILABLE`）
 - [ ] 要收真钱就设 `PAY_NOTIFY_BASE` / `PAY_RETURN_URL`（**公网**绝对地址，不是容器内部地址）：
       不设则渠道不回调，到账慢十来分钟、且用户付完回不到你的页面；启动日志 `grep "payment.callback-url"` 能确认生效值
-- [ ] 没设 `PAY_NOTIFY_BASE` 的话，**别停用**后台的 `pay-order-reconcile` 任务：两条到账路径全断 = 钱到账了额度永远不发
+- [ ] 确认 `pay-order-reconcile` 任务已启用，真实渠道需要有效的 HTTPS 回调。
 - [ ] 要开邀请奖励就设 `INVITE_REWARD_INVITER` / `INVITE_REWARD_INVITEE`（默认不发；启动日志会念一遍生效值）
 - [ ] 售价与毛利符合经营策略：`SALE_MARKUP` / `MIN_MARGIN` 已设置（默认不加价、不许亏本卖）
 - [ ] 按 token 计价的模型配了「默认输出上限」，否则请求必须自带 `max_tokens`

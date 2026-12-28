@@ -1340,7 +1340,7 @@ ntx32b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MO
   || fail "重投又入账了: 余额 ${bal32}→${bal32b} 台账 ${ntx32}→${ntx32b}"
 
 # 后台「同步支付状态」：向支付平台查单，平台确认已付才入账；没有无凭证的「标记已支付」。
-# 已支付的单 → ALREADY_FINAL；新开一笔待支付单走沙箱 → 沙箱不支持查单 → UNSUPPORTED，订单与余额都不动；无凭据 → 401。
+# 已支付的单 → ALREADY_FINAL；新开一笔待支付单走沙箱 → 沙箱没有支付凭证 → WAITING，订单与余额都不动；无凭据 → 401。
 # GJWT 由 S30 重启后重新登录取得。
 PO32=$(q "SELECT id FROM finance_orders WHERE merchant_order_id='$MOID'")
 sy1=$(curl -s --max-time 15 -X POST "$U/admin/pay/order/sync/$PO32" -H "Authorization: Bearer $GJWT" -H "$CT" -d '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['status'])" 2>/dev/null)
@@ -1349,9 +1349,9 @@ MOID2=$(jdata merchantOrderId); PO32B=$(q "SELECT id FROM finance_orders WHERE m
 sy2=$(curl -s --max-time 15 -X POST "$U/admin/pay/order/sync/$PO32B" -H "Authorization: Bearer $GJWT" -H "$CT" -d '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['status'])" 2>/dev/null)
 st32b=$(q "SELECT status FROM finance_orders WHERE id=$PO32B"); bal32c=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 sy3=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/admin/pay/order/sync/$PO32B" -H "$CT" -d '{}')
-[ "$sy1" = "ALREADY_FINAL" ] && [ "$sy2" = "UNSUPPORTED" ] && [ "$st32b" = "0" ] && [ "$bal32c" = "$bal32" ] && [ "$sy3" = "401" ] \
-  && pass "同步支付状态：已支付单=${sy1}；沙箱待支付单=${sy2}（不支持查单，订单仍待支付、余额不动）；无凭据=${sy3}" \
-  || fail "同步支付状态不对: 已支付单=${sy1}(期望ALREADY_FINAL) 沙箱单=${sy2}(期望UNSUPPORTED) 订单状态=${st32b}(期望0) 余额 ${bal32}→${bal32c} 无凭据=${sy3}(期望401)"
+[ "$sy1" = "ALREADY_FINAL" ] && [ "$sy2" = "WAITING" ] && [ "$st32b" = "0" ] && [ "$bal32c" = "$bal32" ] && [ "$sy3" = "401" ] \
+  && pass "同步支付状态：已支付单=${sy1}；沙箱待支付单=${sy2}（尚无收款凭证，订单仍待支付、余额不动）；无凭据=${sy3}" \
+  || fail "同步支付状态不对: 已支付单=${sy1}(期望ALREADY_FINAL) 沙箱单=${sy2}(期望WAITING) 订单状态=${st32b}(期望0) 余额 ${bal32}→${bal32c} 无凭据=${sy3}(期望401)"
 
 echo "[S33] 入账失败可恢复：整笔回滚，不留「付了钱没额度」也不留「已支付但台账没记」"
 rc33=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
@@ -1418,7 +1418,17 @@ bal86b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 rf86=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/admin/pay/refund/create" \
   -H "Authorization: Bearer $GJWT" -H "$CT" \
   -d "{\"merchantOrderId\":\"$MOID86\",\"merchantRefundId\":\"s86-refund-$RID86\",\"refundAmount\":100}")
-sleep 1
+# 申请只生成沙箱凭证，查单确认后才允许扣回。重复查单必须幂等。
+refund_sync86() {
+  local id
+  id=$(q "SELECT id FROM finance_refunds WHERE merchant_refund_id='$1'")
+  [[ "$id" =~ ^[0-9]+$ ]] || return 1
+  curl -fsS --max-time 20 -X POST "$U/admin/pay/refund/sync/$id" -H "Authorization: Bearer $GJWT" -H "$CT" -d '{}' |
+    python3 -c 'import sys,json; r=json.load(sys.stdin);sys.exit(0 if r["code"]==0 and r["data"]["status"]==2 else 1)'
+}
+pending86=$(q "SELECT f.status||':'||a.balance||':'||(SELECT count(*) FROM finance_consumption_transactions WHERE ref='refund:$MOID86') FROM finance_refunds f JOIN finance_consumption_accounts a ON a.user_id=1 WHERE f.merchant_refund_id='s86-refund-$RID86'")
+[ "$pending86" = "1:$bal86b:0" ] && pass "退款受理待确认，无扣款无流水" || fail "退款待确认 $pending86"
+refund_sync86 "s86-refund-$RID86" || fail "首笔退款查单"
 bal86c=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 ps86=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$RID86")
 rtx86=$(q "SELECT type||':'||amount FROM finance_consumption_transactions WHERE ref='refund:$MOID86'")
@@ -1431,6 +1441,7 @@ for suffix86 in "" "-rest" "-rest"; do
   curl -fsS --max-time 15 -o "$GB" -X POST "$U/admin/pay/refund/create" \
     -H "Authorization: Bearer $GJWT" -H "$CT" \
     -d "{\"merchantOrderId\":\"$MOID86\",\"merchantRefundId\":\"s86-refund-$RID86$suffix86\",\"refundAmount\":100}" || fail "退款重投失败 $suffix86"
+  refund_sync86 "s86-refund-$RID86$suffix86" || fail "退款确认及重查 $suffix86"
 done
 end86=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 state86=$(q "SELECT r.pay_status||':'||o.status FROM gateway_quota_recharges r JOIN finance_orders o ON r.pay_order_id=o.id WHERE r.id=$RID86")
@@ -2548,14 +2559,8 @@ atD55=$(q "SELECT COALESCE(group_code,'<null>')||'/'||COALESCE(group_source,'<nu
 #   B 把 A 里真发出去的 notify_url 剥掉基址、打回本机 → 200；同一路径多挂一段 → 404 作对照。
 #     这一块与单测各证一半：单测钉得住字面量，钉不住「路由真注册了」；反过来改常量时两处一起改，
 #     这一块仍绿（钉字面量的是 PayNotifyRouteTest）
-#   C 没配 → 两个参数都不出现，但 payload 仍是那条真 alipay 跳转地址、下单仍 200：留空是退化不是失败。
-#     额外钉日志文案：两行各说各的后果（return_url 没配与「渠道会不会回调」无关，共用一句就是说谎），
-#     且提到的名字是后台任务页上真能搜到的 job id 而不是类名
-#   D 写错（漏 scheme）→ 按未配置处理并记 ERROR，**且只影响那一个变量**（return_url 照常发）。
-#     这一块最要紧：静默接受一个不带 scheme 的地址，渠道会判成非法参数，那是连单都下不了
-#   E 两条到账路径同时断（基址没生效 + 对账任务在后台被停用）→ ERROR；而只要还剩一条路就不该报。
-#     这是 C 那行 WARN 的下游：它承诺了「靠对账任务兜底」，而那个任务能被停用（infra_jobs 是运行期
-#     调度真源）。承诺不成立时不响的话，后果是钱到账了额度永远不发，而两边（用户、运维）都看不到原因
+#   C/D 缺少或写错回调时禁用真实下单，独立检查返回地址和启动日志。
+#   E 历史待支付单同时失去回调和查单时必须告警。
 # 不覆盖沙箱渠道：SandboxPayPlatform 的 payload 是站内相对地址（模拟收银台），它本就不该带公网回调。
 # 基址用 .test 保留域（RFC 2606）：本场景从不真去连它（alipay 的 WAP 下单是页面接口，不发请求），
 # 但万一哪天有人拿这个 payload 去 curl，也不会打到一个真实第三方身上。
@@ -2579,7 +2584,7 @@ lg56() { grep "payment.callback-url" "$WORK/logs/all.log" 2>/dev/null | grep "$1
 lvl56() { printf '%s' "$1" | grep -oE " (ERROR|WARN|INFO) " | head -1 | tr -d ' '; }
 # 密钥取自 module-finance 的测试 fixture，不在 harness 里抄第二份：抄一份的话日后 fixture 换密钥，
 # 这里会静默过期，表现同样是下单 500「签名失败」，但原因在 harness 自己。那份 fixture 由 13 条单测
-# 盯着，不会悄悄消失；真取不到就整段跳过并喊一声 —— 静默跳过等于这五块覆盖不存在。
+# 盯着，不会悄悄消失；缺少 fixture 时回归失败。
 KEYS56="$ROOT/../Neton/neton-application-module-finance/src/commonTest/kotlin/channel/AlipayTestKeys.kt"
 rk56() { python3 -c '
 import sys
@@ -2592,7 +2597,7 @@ else:
 ' "$KEYS56" "$1" 2>/dev/null; }
 PRIV56=$(rk56 PRIVATE_KEY); PUB56=$(rk56 PUBLIC_KEY)
 if [ -z "$PRIV56" ] || [ -z "$PUB56" ]; then
-  echo "  ⚠️  取不到 alipay 测试密钥（$KEYS56 不在？priv=${#PRIV56}B pub=${#PUB56}B）：S56 四块整段跳过" >&2
+  fail "S56 缺少 Finance 测试 fixture $KEYS56"
 else
 BASE56="https://pay.netonapi.test"; RET56="https://console.netonapi.test/billing"
 # config 用 json.dumps 组装：私钥是 1.6KB base64，手拼进 SQL 迟早漏一个转义。
@@ -2641,17 +2646,17 @@ hc56=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X POST "$U$pb56/nop
   && pass "块B 那条地址是活路由：把 A 里发出去的 notify_url 剥掉基址得 ${pb56} → 打回本机 ${hb56}、回执 '${ab56}'（验签不过，符合预期：本发只证路由存在）；对照 ${pb56}/nope → ${hc56}，所以那个 ${hb56} 是真匹配上的，不是兜底路由" \
   || fail "块B 发出去的地址打不回来: 剥基址后的路径='${pb56}'(期望 /app/pay/channel-notify/alipay56；空串说明块A 的 notify_url 不以配置的基址开头) 打回本机=${hb56}(期望200；404 说明注册的路由与发出去的地址各说各话 —— 那正是本条缺陷) 对照多挂一段=${hc56}(期望404；非404 说明有兜底路由在应答，那么「打回本机不是 404」就不证明任何事) 回执='${ab56}'"
 
-# ── 块 C：没配 → 两个参数都不出现，但下单照样成功（留空是退化，不是失败）──
+# 无 HTTPS 回调时真实渠道不可用。无支付单、无未关闭的意图。
+orders56() { q "SELECT (SELECT count(*) FROM finance_orders WHERE channel_code='alipay56')||':'||(SELECT count(*) FROM gateway_quota_recharges WHERE user_id=1 AND pay_status=0)"; }
+before56=$(orders56)
 stop_app; boot_app NETONAPI_QUOTA_PER_PRICE_UNIT=1000
 [ -n "$GJWT" ] || GJWT=$(admin_jwt)   # 复用：admin 登录有 IP 限流，token 跨重启有效
 rcC56=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"alipay56"}')
-plC56=$(jf56 payload)
-# 两面都断言：既要「没有回调参数」，也要「payload 仍是那条真 alipay 跳转地址」。
-# 只断言前者的话，一个把整个 prepay 弄挂的实现（payload 空）同样能过 —— 与块A 的正反配对同一个道理。
-ali56=no; grep -q "openapi.alipay.com" <<< "$plC56" && ali56=yes
-nnC56=no; grep -q "notify_url=" <<< "$plC56" && nnC56=yes
-nrC56=no; grep -q "return_url=" <<< "$plC56" && nrC56=yes
+blocked56() {
+  grep -q 'PAY_CHANNEL_UNAVAILABLE' "$GB" && ! grep -q 'openapi.alipay.com' "$GB" &&
+    [ "$(orders56)" = "$before56" ]
+}
 lcC56=$(lg56 NETONAPI_PAY_NOTIFY_BASE); lcC56l=$(lvl56 "$lcC56")
 lrC56=$(lg56 NETONAPI_PAY_RETURN_URL); lrC56l=$(lvl56 "$lrC56")
 # 两行各说各的后果：return_url 没配与「渠道会不会回调」无关。共用一句文案的话其中一行会说谎，
@@ -2662,27 +2667,20 @@ own56=no; grep -q "pay-order-reconcile" <<< "$lcC56" && own56=yes
 cls56=no; grep -q "PayOrderReconcileJob" <<< "$lcC56" && cls56=yes
 back56=no; grep -q "回不来" <<< "$lrC56" && back56=yes
 lie56=no; grep -q "pay-order-reconcile" <<< "$lrC56" && lie56=yes
-[ "$rcC56" = "200" ] && [ "$ali56" = "yes" ] && [ "$nnC56" = "no" ] && [ "$nrC56" = "no" ] \
-  && [ "$lcC56l" = "WARN" ] && [ "$lrC56l" = "WARN" ] && [ "$own56" = "yes" ] && [ "$cls56" = "no" ] \
-  && [ "$back56" = "yes" ] && [ "$lie56" = "no" ] \
-  && pass "块C 没配就退化、不失败：不传两个 env 重启 → 下单=${rcC56}、payload 仍是真 alipay 跳转地址(${ali56})，但 notify_url 出现=${nnC56}、return_url 出现=${nrC56}（都不发，退化成靠对账任务查单兜底）；两行日志都是 ${lcC56l}/${lrC56l} 且各说各的后果（notify 行提 job id pay-order-reconcile=${own56}、没写成类名=${cls56}、return 行提回不来=${back56}、return 行没借对账任务=${lie56}）" \
-  || fail "块C 未配置时的行为不对: 下单=${rcC56}(期望200，留空不该让下单失败) payload 仍是 alipay 跳转地址=${ali56}(期望yes；no 说明 prepay 本身挂了，那么「没有 notify_url」是假象) notify_url 出现=${nnC56}(期望no) return_url 出现=${nrC56}(期望no) 两行级别='${lcC56l}'/'${lrC56l}'(期望WARN/WARN；空说明这行日志压根没写，运营就无从知道回调没配) notify行提 job id=${own56}(期望yes) notify行写成了类名=${cls56}(期望no；yes 说明日志点了个后台任务页上搜不到的名字 —— 那一列是 @Job.id) return行提回不来=${back56}(期望yes) return行借了对账任务=${lie56}(期望no；yes 说明两行又共用了同一句文案 —— return_url 没配并不影响渠道回调，那句话会把人送去查一条没坏的路) notify行='${lcC56:0:170}' return行='${lrC56:0:170}'"
+[ "$rcC56" = 400 ] && blocked56 &&
+  [ "$lcC56l/$lrC56l/$own56/$cls56/$back56/$lie56" = WARN/WARN/yes/no/yes/no ] &&
+  pass "块C 回调缺失阻止真实下单，查单与跳转告警独立" || fail "块C 拦截或告警异常 $rcC56 $lcC56l $lrC56l"
 
-# ── 块 D：写错（漏 scheme）→ 按未配置处理 + ERROR，且只影响那一个变量 ──
 BAD56="pay.netonapi.test"
 stop_app; boot_app NETONAPI_QUOTA_PER_PRICE_UNIT=1000 NETONAPI_PAY_NOTIFY_BASE="$BAD56" NETONAPI_PAY_RETURN_URL="$RET56"
 [ -n "$GJWT" ] || GJWT=$(admin_jwt)   # 复用：admin 登录有 IP 限流，token 跨重启有效
 rcD56=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"alipay56"}')
-plD56=$(jf56 payload)
-ndD56=no; grep -q "notify_url=" <<< "$plD56" && ndD56=yes
-rdD56=no; grep -q "return_url=" <<< "$plD56" && rdD56=yes
 ldD56=$(lg56 NETONAPI_PAY_NOTIFY_BASE); ldD56l=$(lvl56 "$ldD56")
 lrD56=$(lg56 NETONAPI_PAY_RETURN_URL); lrD56l=$(lvl56 "$lrD56")
-[ "$rcD56" = "200" ] && [ "$ndD56" = "no" ] && [ "$rdD56" = "yes" ] && [ "$ldD56l" = "ERROR" ] && [ "$lrD56l" = "INFO" ] \
-  && grep -q "$BAD56" <<< "$ldD56" \
-  && pass "块D 写错不静默、也不连累另一半：notify 基址漏 scheme('${BAD56}') → 启动日志 ${ldD56l} 且点名了原值，payload 里 notify_url 出现=${ndD56}（按未配置处理，不把非法地址发给渠道）；return_url 出现=${rdD56}、它那行仍是 ${lrD56l} —— 两个变量各判各的；下单=${rcD56}（没被拖累）" \
-  || fail "块D 非法配置的处置不对: 下单=${rcD56}(期望200；400/500 说明非法地址被原样发给了渠道，那是连单都下不了) notify_url 出现=${ndD56}(期望no) return_url 出现=${rdD56}(期望yes，一个变量写错不该连累另一个) notify 行级别='${ldD56l}'(期望ERROR；WARN 说明非法值被当成「没配」，两者后果不同) return 行级别='${lrD56l}'(期望INFO) notify 行点名原值=$(printf '%s' "$ldD56" | grep -c "$BAD56")(期望1) 行内容 '${ldD56:0:160}'"
+[ "$rcD56" = 400 ] && blocked56 && [ "$ldD56l/$lrD56l" = ERROR/INFO ] &&
+  grep -q "$BAD56" <<< "$ldD56" &&
+  pass "块D 非法回调被拦截，合法跳转地址仍生效" || fail "块D 拦截或日志异常 $rcD56 $ldD56l $lrD56l"
 
 # ── 块 E：两条到账路径同时断 → 必须响，而且不能无条件响 ──
 # notify 没生效时到账只剩对账任务这一条路，而 infra_jobs 是运行期调度真源 —— 那个任务能被停用
@@ -3097,7 +3095,7 @@ nomp=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X POST "$U/v1/audio
 echo "[S77] 邮件通道与邮箱找回密码"
 # S77/S78 验的是真实投递（厂商 HTTP 与 SMTP 握手），而 harness 全局开着验证码模拟通道（只存不发，
 # 短信与邮件一视同仁）。这两段临时以环境变量关掉模拟重启网关，S78 之后按 S72 的环境恢复。
-S72_ENV=(NETONAPI_QUOTA_PER_PRICE_UNIT=1000 NETONAPI_METRICS_TOKEN=mt)
+S72_ENV=(NETONAPI_PAY_NOTIFY_BASE=https://pay.netonapi.test NETONAPI_QUOTA_PER_PRICE_UNIT=1000 NETONAPI_METRICS_TOKEN=mt)
 stop_app; boot_app "${S72_ENV[@]}" NETON_SECURITY__VERIFICATION__SIMULATE=false
 fake mail 9939; sleep 1
 q "DELETE FROM system_message_channels WHERE type='email'" >/dev/null 2>&1
@@ -3612,6 +3610,13 @@ pcmenu=$(q "SELECT COUNT(*) FROM system_menus WHERE component='pay/channel/index
 # 收银台只列此刻真能下单的通道：模拟支付关着时只有真实通道，开着时只有沙箱通道（与下单同一互斥）
 setsite payment.mock.enabled false >/dev/null
 applist=$(curl -s --max-time 10 "$U/app/pay/channel/list" -H "Authorization: Bearer $UJWT")
+python3 -c 'import json,sys; d=json.load(sys.stdin);assert d["code"]==0 and isinstance(d["data"],list) and all(c["code"]!="s81_alipay" for c in d["data"])' <<< "$applist" &&
+  pass "收银台隐藏不完整的支付宝配置" || fail "未正确过滤不完整渠道"
+# 通过管理接口补齐测试商户配置，验证同一渠道在具备下单条件后可见。
+config81=$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$CFG56")
+curl -fsS --max-time 10 -o /dev/null -X PUT "$U/admin/pay/channel/update" -H "Authorization: Bearer $GJWT" -H "$CT" \
+  -d "{\"id\":${pcid:-0},\"code\":\"s81_alipay\",\"platformCode\":\"alipay\",\"method\":\"alipay\",\"displayMode\":\"REDIRECT_URL\",\"config\":$config81,\"feeRate\":6,\"status\":1}" || fail "补齐渠道配置失败"
+applist=$(curl -fsS --max-time 10 "$U/app/pay/channel/list" -H "Authorization: Bearer $UJWT")
 pcapp=$(grep -c "s81_alipay" <<< "$applist"); sboff=$(grep -c "sandbox_" <<< "$applist")
 setsite payment.mock.enabled true >/dev/null
 applist=$(curl -s --max-time 10 "$U/app/pay/channel/list" -H "Authorization: Bearer $UJWT")
@@ -3660,7 +3665,7 @@ MODSRC="$HERE/../../Neton"
 if [ -d "$MODSRC" ]; then
   # gateway 模块在服务端仓 module-gateway/，其余是 Neton/ 下的通用模块
   for d in "$MODSRC"/neton-application-module-{system,infra,account,member,finance,platform} "$BACKEND_DIR/module-gateway"; do
-    grep -rhoE '@Permission\("[^"]+"\)' "$d/src/commonMain/kotlin" 2>/dev/null | sed 's/@Permission("//;s/")//'
+    grep -rhoE '^[[:space:]]*@(neton\.core\.annotations\.)?Permission\("[^"]+"\)' "$d/src/commonMain/kotlin" 2>/dev/null | cut -d '"' -f2
   done | sort -u > /tmp/netonapi-backend-perms.txt
   q "SELECT DISTINCT permission FROM system_menus WHERE permission <> '' AND status = 1" | sort -u > /tmp/netonapi-menu-perms.txt
   dead=$(comm -13 /tmp/netonapi-backend-perms.txt /tmp/netonapi-menu-perms.txt | tr '\n' ' ')
