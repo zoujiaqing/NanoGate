@@ -102,8 +102,12 @@ class H(BaseHTTPRequestHandler):
             self._json(200,{"data":{"task_id":"kling","task_status":"succeed","task_result":{"videos":[{"url":"https://example.test/k"}]}}}); return
         if self.path == "/v1/videos/missing":
             self._json(200,{"id":"missing","status":"completed"}); return
-        if self.path == "/v1/videos/text2video/spec-job":
-            self._json(200,{"data":{"task_id":"spec-job","task_status":"succeed","task_result":{"videos":[{"duration":"5","url":"https://example.test/k"}]}}}); return
+        if self.path in ("/v1/videos/text2video/spec-job", "/v1/videos/text2video/spec-bad", "/v1/videos/text2video/spec-empty"):
+            job = self.path.split("/")[-1]
+            clip = {"duration":"10" if job == "spec-bad" else "5.04"}
+            if job != "spec-empty":
+                clip["url"] = "https://example.test/k"
+            self._json(200,{"data":{"task_id":job,"task_status":"succeed","task_result":{"videos":[clip]}}}); return
         if self.path.startswith("/v1/videos/"):
             if self.path.endswith("/content"):
                 data = b"video-bytes"
@@ -218,10 +222,10 @@ class H(BaseHTTPRequestHandler):
                 assert self.path == "/?Action=CVSync2AsyncGetResult&Version=2022-08-31"
                 assert obj["task_id"] == "native-jm"
                 self._json(200, {"code":10000,"data":{"status":"done","video_url":"https://example.test/j"}}); return
-            if self.path == "/v1/videos/text2video" and json.loads(self._raw_body).get("prompt") == "spec":
+            if self.path == "/v1/videos/text2video" and json.loads(self._raw_body).get("prompt") in ("spec","spec-bad","spec-empty"):
                 obj=json.loads(self._raw_body)
                 assert (obj["model_name"],obj["mode"],obj["duration"],obj["sound"]) == ("kling-v3","pro","5","on")
-                self._json(200,{"code":0,"data":{"task_id":"spec-job"}}); return
+                self._json(200,{"code":0,"data":{"task_id":"spec-job" if obj["prompt"] == "spec" else obj["prompt"]}}); return
             if self.path in ("/v1/videos/text2video", "/v1/videos/image2video") and json.loads(self._raw_body).get("prompt") == "native":
                 self.check_kling()
                 obj = json.loads(self._raw_body)

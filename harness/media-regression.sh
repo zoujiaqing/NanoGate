@@ -176,6 +176,15 @@ spec_saved=$(curl -sS --max-time 10 "$media_url/media-rate" -H "$media_auth" -H 
 spec_payload='{"model":"m-img","prompt":"spec","version":"kling-v3","seconds":5,"mode":"pro","sound":"on"}'
 [ "$(native_call /v1/videos -d "${spec_payload/pro\"/std\"}" -o /dev/null -w '%{http_code}')" = 400 ] &&
   pass 'Kling unpriced specification rejected' || fail "Kling rate $spec_saved"
+for variant in spec-bad spec-empty; do
+  lost=$(native_call /v1/videos -d "${spec_payload/spec/$variant}" | video_id)
+  before_loss=$(q "SELECT count(*) FROM gateway_usage_logs WHERE status='undelivered' AND charged=0 AND cost=12000")
+  for poll in 1 2; do native_call "/v1/videos/$lost" >/dev/null; done
+  [ "$(q "SELECT status||'/'||charged||'/'||cost FROM gateway_settlements WHERE settlement_id='$lost'")" = RELEASED/0/12000 ] &&
+    [ "$(q "SELECT count(*) FROM gateway_usage_logs WHERE status='undelivered' AND charged=0 AND cost=12000")" = "$((before_loss+1))" ] &&
+    [ "$(q "SELECT count(*) FROM finance_consumption_transactions WHERE ref='settlement:$lost'")" = 0 ] &&
+    pass "Kling $variant records one platform loss without debit" || fail "Kling loss $variant $lost"
+done
 spec_job=$(native_call /v1/videos -d "$spec_payload" | video_id)
 q "UPDATE gateway_media_rates SET kling_specs='[]' WHERE model='m-img'" >/dev/null
 for poll in 1 2; do native_call "/v1/videos/$spec_job" >/dev/null; done

@@ -93,7 +93,7 @@ SELECT 'settlement' AS source,s.status,count(*) AS orders,
  count(*) FILTER (WHERE CASE WHEN s.status='FINALIZED' AND s.charged>0
     THEN t.user_id IS DISTINCT FROM s.user_id OR t.amount IS DISTINCT FROM -s.charged OR t.type IS DISTINCT FROM 'consume'
     ELSE t.ref IS NOT NULL END) AS mismatches,
- count(*) FILTER (WHERE s.status='FINALIZED' AND s.cost>s.charged) AS losses,
+ count(*) FILTER (WHERE (s.status='FINALIZED' OR (s.status='RELEASED' AND s.outcome='undelivered')) AND s.cost>s.charged) AS losses,
  count(*) FILTER (WHERE s.status='FINALIZED' AND s.outcome='partial' AND s.charged=0 AND s.cost=0
     AND s.prompt_tokens=0 AND s.completion_tokens=0 AND s.cache_read_tokens=0 AND s.cache_write_tokens=0) AS unknown_usage,
  sum(s.reserved_amount) FILTER (WHERE s.status NOT IN ('FINALIZED','RELEASED')) AS held_micro
@@ -105,7 +105,7 @@ SELECT 'provider' AS source, channel_id, upstream_model, count(*) AS calls,
  sum(prompt_tokens) AS prompt, sum(completion_tokens) AS completion, sum(cache_read_tokens) AS cache_read,
  sum(cache_write_tokens) AS cache_write,sum(charged) AS charged_micro,sum(cost) AS cost_micro,
  sum(charged-cost) AS margin_micro
-FROM gateway_settlements WHERE status='FINALIZED'
+FROM gateway_settlements WHERE (status='FINALIZED' OR (status='RELEASED' AND outcome='undelivered'))
  AND created_at >= :'start_ms'::bigint AND created_at < :'end_ms'::bigint
 GROUP BY channel_id,upstream_model ORDER BY channel_id,upstream_model;
 COMMIT;
