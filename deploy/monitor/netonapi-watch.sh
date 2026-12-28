@@ -56,6 +56,22 @@ if [ -n "$metrics" ]; then
   manual=$(printf '%s\n' "$metrics" | awk '$1=="netonapi_settlements_manual_review"{print $2}')
   if [ "${manual:-0}" -gt 0 ] 2>/dev/null; then report settlement fail "$manual 笔结算待人工复核（管理台「结算待处理」）"; else report settlement ok ""; fi
 
+  scan=$(awk '$1=="netonapi_settlements_last_scan_seconds"{print $2}' <<< "$metrics")
+  held=$(awk '$1=="netonapi_settlements_held_micro"{print $2}' <<< "$metrics")
+  oldest=$(awk '$1=="netonapi_settlements_oldest_seconds"{print $2}' <<< "$metrics")
+  queued=$(awk '$1=="netonapi_settlements_pending"{print $2}' <<< "$metrics")
+  if ! [[ $scan =~ ^[0-9]+$ ]] || [ $((now - scan)) -gt 180 ]; then
+    report recovery fail "结算恢复任务超过 180 秒没有成功扫描，请检查 gateway-settlement-recovery"
+  else
+    report recovery ok ""
+  fi
+  if [ "${oldest:-0}" -ge 300 ] 2>/dev/null; then
+    report backlog fail "结算最老等待 ${oldest}s，持有 ${held:-?} μUSD，待处理 ${queued:-?} 笔，人工复核 ${manual:-?} 笔"
+  else
+    report backlog ok ""
+  fi
+  report metrics ok ""
+
   costfail=$(printf '%s\n' "$metrics" | awk '$1=="netonapi_channel_cost_sync_failing"{print $2}')
   if [ "${costfail:-0}" -gt 0 ] 2>/dev/null; then report costs fail "$costfail 条渠道的上游价目同步失败或超过 24 小时没成功，成本数据在变旧（渠道「成本」里看原因）"; else report costs ok ""; fi
   pending=$(printf '%s\n' "$metrics" | awk '$1=="netonapi_price_pending_changes"{print $2}')
@@ -71,6 +87,8 @@ if [ -n "$metrics" ]; then
   else
     report channels ok ""
   fi
+else
+  report metrics fail "无法读取 /metrics，请检查服务状态和指标令牌"
 fi
 
 if [ -n "${BACKUP_DIR:-}" ]; then

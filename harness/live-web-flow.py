@@ -67,27 +67,22 @@ def admin(method, path, body=None):
     return req(plain, method, ADMIN + path, body, {"Authorization": "Bearer " + ATOK})
 
 
-# 渠道成本目前按官方价记（成本 = 官方价，正式拿货价待补），任何低于官方价的折扣都会被毛利闸门拦下（MODEL_PRICE_BELOW_COST）。
-# 这里测的是「折扣怎么生效」，所以测试期间把承载渠道的成本临时记成官方价 5 折，跑完原样恢复（只影响这几分钟的成本记账，不影响扣费）。
-COST_FIELDS = ("id", "name", "type", "baseUrl", "groups", "models", "capabilities", "modelMapping", "paramOverride", "priority", "weight",
-               "proxyUrl", "apiVersion", "providerConfig", "costDiscount", "costSource", "upstreamPricingFormat", "upstreamPricingUrl",
-               "upstreamGroupRatio", "upstreamCreditRate", "lossPolicy", "reasoningSuffix", "remark")
+from model_routes import save_routes, temporary_discount
+
+
+def route_admin(method, path, body=None):
+    res = admin(method, "/admin" + path, body)
+    if not ok(res):
+        raise RuntimeError(f"route request failed {method} {path}")
+    return res[1].get("data")
+
+
 def set_channel_cost(names, discount=None, restore=None):
-    """discount 给值 = 临时调低并返回原值；restore 给原值 = 恢复。"""
-    hdr = {"Authorization": "Bearer " + ATOK}
-    s, lst = req(plain, "GET", ADMIN + "/admin/gateway/channel/list", None, hdr)
-    saved = {}
-    for c in lst["data"]:
-        if c["name"] not in names: continue
-        s, d = req(plain, "GET", ADMIN + f"/admin/gateway/channel/get/{c['id']}", None, hdr)
-        ch = d["data"]; body = {k: ch[k] for k in COST_FIELDS if k in ch}
-        saved[c["id"]] = (ch.get("costSource"), ch.get("costDiscount"))
-        if restore is not None:
-            body["costSource"], body["costDiscount"] = restore[c["id"]]
-        else:
-            body["costSource"], body["costDiscount"] = "official", discount
-        req(plain, "PUT", ADMIN + "/admin/gateway/channel/update", body, hdr)
-    return saved
+    model = "gpt-4o-mini"
+    if restore is not None:
+        return save_routes(route_admin, model, restore.values())
+    return temporary_discount(route_admin, model, names, discount)
+
 
 
 # ═══ 1. 网站页面 ═══

@@ -85,15 +85,25 @@ price_row = next((p for p in admin("GET", "/gateway/price/list") if p["model"] =
 if not price_row:
     print(f"FATAL {MODEL} 没有价格行"); sys.exit(2)
 orig_listed, orig_access = price_row["listed"], price_row.get("access", "ALL")
-orig_routes = [r for r in admin("GET", f"/gateway/channel/model-routes?model={MODEL}") if r["serving"]]
-admin("PUT", f"/gateway/price/listed?id={price_row['id']}&listed=1")
-admin("PUT", f"/gateway/channel/model-routes", {"model": MODEL, "routes": [{"channelId": c, "upstreamModel": None} for c in CHANNELS]})
+from model_routes import serving_routes, save_routes
+
+rows, orig_routes = serving_routes(admin, MODEL)
+by_id = {r["channelId"]: r for r in rows}
+# Use a preconfigured rate even for a currently disabled route. Never guess a supplier cost.
+chosen = []
+for cid in CHANNELS:
+    row = by_id[cid]
+    if not row.get("costDiscount"):
+        sys.exit(f"Configure a model discount for {cid} / {MODEL} before running this rehearsal")
+    chosen.append({"channelId": cid, "upstreamModel": row.get("upstreamModel"), "costDiscount": row["costDiscount"]})
 OFF_IN, OFF_OUT = price_row["inputPrice"], price_row["outputPrice"]
 markup = admin("GET", "/gateway/price/check")["markup"]
 PLAT_IN, PLAT_OUT = str(float(OFF_IN) * float(markup)), str(float(OFF_OUT) * float(markup))
 check(True, f"上架 {MODEL}（官方价 ${OFF_IN} / ${OFF_OUT}，加价率 ×{markup}）并指定服务上游 {CHANNELS}")
 
 try:
+    admin("PUT", f"/gateway/price/listed?id={price_row['id']}&listed=1")
+    save_routes(admin, MODEL, chosen)
     # ════════ 2. 新用户、手动充值 ════════
     uname = "fc" + secrets.token_hex(4)
     pw = "fc-" + secrets.token_hex(8)
@@ -184,9 +194,9 @@ finally:
     except NameError:
         pass
     admin("PUT", f"/gateway/price/access?id={price_row['id']}&access={orig_access}")
-    admin("PUT", f"/gateway/channel/model-routes", {"model": MODEL, "routes": [{"channelId": r["channelId"], "upstreamModel": r.get("upstreamModel")} for r in orig_routes]})
+    save_routes(admin, MODEL, orig_routes.values())
     admin("PUT", f"/gateway/price/listed?id={price_row['id']}&listed={orig_listed}")
-    print(f"  已恢复：listed={orig_listed} access={orig_access} 服务上游={[r['channelId'] for r in orig_routes]}")
+    print(f"  已恢复：listed={orig_listed} access={orig_access} 服务上游={list(orig_routes)}")
 
 print(f"═══ 结果：{sum(RESULTS)} passed, {len(RESULTS) - sum(RESULTS)} failed ═══")
 sys.exit(0 if all(RESULTS) else 1)

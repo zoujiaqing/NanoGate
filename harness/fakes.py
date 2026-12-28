@@ -12,6 +12,7 @@ PORT = int(os.environ.get("PORT", "9990"))
 # 若网关泄漏 producer 协程（仍在读上游），bigstream handler 不会退出，计数停在 >0——据此断言无残留。
 _inflight = 0
 _last_mail = None
+_wan_polls = {}
 # turnstile：用过的凭证（模拟一次性）与最后一次核验请求
 _used_tokens = set()
 _last_verify = None
@@ -41,7 +42,84 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def check_kling(self):
+        token = self.headers["Authorization"].removeprefix("Bearer ")
+        head, body, sig = token.split(".")
+        assert json.loads(base64.urlsafe_b64decode(head + "=="))["alg"] == "HS256"
+        claims = json.loads(base64.urlsafe_b64decode(body + "=="))
+        assert claims["iss"] == "fixture" and claims["nbf"] <= time.time() < claims["exp"]
+        assert claims["exp"] - claims["nbf"] == 1805
+        expected = hmac.digest(b"fixture-secret", (head + "." + body).encode(), "sha256")
+        assert hmac.compare_digest(expected, base64.urlsafe_b64decode(sig + "=="))
+
+    def check_jimeng(self):
+        sha = hashlib.sha256(self._raw_body).hexdigest()
+        assert self.headers["X-Content-Sha256"] == sha
+        date = self.headers["X-Date"]
+        fields = "content-type;host;x-content-sha256;x-date"
+        lines = "".join(f"{k}:{self.headers[k]}\n" for k in fields.split(";"))
+        canonical = "\n".join(["POST", "/", self.path.split("?")[1], lines, fields, sha])
+        scope = date[:8] + "/cn-north-1/cv/request"
+        sign = "\n".join(["HMAC-SHA256", date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+        key = b"fixture-secret"
+        for part in scope.split("/"):
+            key = hmac.digest(key, part.encode(), "sha256")
+        sig = hmac.digest(key, sign.encode(), "sha256").hex()
+        assert self.headers["Authorization"] == f"HMAC-SHA256 Credential=fixture/{scope}, SignedHeaders={fields}, Signature={sig}"
+
     def do_GET(self):
+        if self.path in ("/v1/videos/image2video/native-image", "/v1/videos/text2video/native-text"):
+            self.check_kling()
+            self._json(200, {"data":{"task_id":self.path.split("/")[-1],"task_status":"succeed",
+                                   "task_result":{"videos":[{"url":"https://example.test/k"}]}}}); return
+        if self.path in ("/ent/v2/tasks/multi-upload/creations", "/ent/v2/tasks/start-end2video/creations", "/ent/v2/tasks/reference2video/creations"):
+            self._json(200, {"state":"success","creations":[{"url":"https://example.test/multi"}]}); return
+        if self.path.startswith("/api/v1/tasks/wanfixture-"):
+            assert self.headers.get("Authorization") == "Bearer k"
+            remote = self.path.split("/")[-1]
+            state = {"wanfixture-fail": "FAILED", "wanfixture-cancel": "CANCELED"}.get(remote,"SUCCEEDED")
+            if remote == "wanfixture-worker":
+                with _lock:
+                    attempt = _wan_polls.get(remote, 0) + 1
+                    _wan_polls[remote] = attempt
+                if attempt == 1:
+                    state = "RUNNING"
+                elif attempt == 2:
+                    remote = "wrong-task"
+            self._json(200,{"output":{"task_id":remote,"task_status":state,
+                                      "results":[{"url":"https://example.test/wan.png"},{"code":"Filtered"}]}}); return
+        if self.path == "/api/v1/tasks/ali":
+            self._json(200,{"output":{"task_id":"ali","task_status":"SUCCEEDED","video_url":"https://example.test/a"}}); return
+        if self.path == "/ent/v2/tasks/vidu/creations":
+            self._json(200,{"state":"success","creations":[{"url":"https://example.test/v"}]}); return
+        if self.path == "/v1/query/video_generation?task_id=hailuo":
+            self._json(200,{"task_id":"hailuo","status":"Success","file_id":"file1"}); return
+        if self.path == "/v1/files/retrieve?file_id=file1":
+            self._json(200,{"file":{"download_url":"https://example.test/h"}}); return
+        if self.path == "/v1beta/operations/gemini":
+            self._json(200,{"name":"operations/gemini","done":True,"response":{"generateVideoResponse":{"generatedVideos":[{"video":{"uri":"https://example.test/g"}}]}}}); return
+        if self.path == "/v1/videos/image2video/kling":
+            self._json(200,{"data":{"task_id":"kling","task_status":"succeed","task_result":{"videos":[{"url":"https://example.test/k"}]}}}); return
+        if self.path == "/v1/videos/missing":
+            self._json(200,{"id":"missing","status":"completed"}); return
+        if self.path == "/v1/videos/text2video/spec-job":
+            self._json(200,{"data":{"task_id":"spec-job","task_status":"succeed","task_result":{"videos":[{"duration":"5","url":"https://example.test/k"}]}}}); return
+        if self.path.startswith("/v1/videos/"):
+            if self.path.endswith("/content"):
+                data = b"video-bytes"
+                self.send_response(200); self.send_header("Content-Type","video/mp4")
+                self.send_header("Content-Length",str(len(data))); self.end_headers()
+                self.wfile.write(data); return
+            rid = self.path.rsplit("/",1)[1]
+            status = "failed" if rid == "bad" else "completed"
+            self._json(200, {"id":rid, "status":status, "seconds":"4"}); return
+        if self.path.startswith("/api/v3/contents/generations/tasks/vtoken"):
+            rid = self.path.split("/")[-1]
+            self._json(200,{"id":rid,"status":"failed" if rid=="vtoken-fail" else "succeeded",
+                            "usage":{"completion_tokens":137,"total_tokens":137},
+                            "content":{"video_url":"https://example.test/seed"}}); return
+        if self.path == "/api/v3/contents/generations/tasks/ark1":
+            self._json(200, {"id":"ark1","status":"succeeded","duration":4,"content":{"video_url":"https://example.test/clip"}}); return
         # GET /inflight → 当前在途请求数（供 harness 轮询断连后归零）
         if MODE == "newapi_pricing" and self.path == "/api/pricing":
             # 假 new-api 的价目接口：返回 PRICING_JSON 指向的文件内容，场景改文件即可模拟上游改价、下架、报错
@@ -118,6 +196,79 @@ class H(BaseHTTPRequestHandler):
         _enter()
         try:
             self._raw_body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path == "/api/v1/services/aigc/video-generation/video-synthesis":
+                assert self.headers["X-DashScope-Async"] == "enable"
+                assert json.loads(self._raw_body)["parameters"]["size"] == "1280*720"
+                self._json(200,{"output":{"task_id":"ali"}}); return
+            if self.path in ("/ent/v2/start-end2video", "/ent/v2/reference2video"):
+                images = json.loads(self._raw_body)["images"]
+                if json.loads(self._raw_body).get("prompt") == "multi-upload":
+                    assert self.path.endswith("/start-end2video")
+                    assert images == ["data:image/png;base64,YWJj", "data:image/jpeg;base64,ZGVm"]
+                    self._json(200, {"task_id":"multi-upload"}); return
+                assert images == (["a","b"] if "start-end" in self.path else ["a","b","c"])
+                self._json(200, {"task_id":self.path.split("/")[-1]}); return
+            if self.path.startswith("/?Action=CVSync2Async"):
+                self.check_jimeng()
+                obj = json.loads(self._raw_body)
+                assert obj["req_key"] == "m-img"
+                if self.path == "/?Action=CVSync2AsyncSubmitTask&Version=2022-08-31":
+                    assert obj["frames"] == 241 and obj["image_urls"] == ["a","b","c"]
+                    self._json(200, {"code":10000,"data":{"task_id":"native-jm"}}); return
+                assert self.path == "/?Action=CVSync2AsyncGetResult&Version=2022-08-31"
+                assert obj["task_id"] == "native-jm"
+                self._json(200, {"code":10000,"data":{"status":"done","video_url":"https://example.test/j"}}); return
+            if self.path == "/v1/videos/text2video" and json.loads(self._raw_body).get("prompt") == "spec":
+                obj=json.loads(self._raw_body)
+                assert (obj["model_name"],obj["mode"],obj["duration"],obj["sound"]) == ("kling-v3","pro","5","on")
+                self._json(200,{"code":0,"data":{"task_id":"spec-job"}}); return
+            if self.path in ("/v1/videos/text2video", "/v1/videos/image2video") and json.loads(self._raw_body).get("prompt") == "native":
+                self.check_kling()
+                obj = json.loads(self._raw_body)
+                assert obj["model_name"] == "m-img" and obj["duration"] == "5"
+                if "image2video" in self.path:
+                    assert obj["image"] == "a" and obj["image_tail"] == "b"
+                self._json(200, {"code":0,"data":{"task_id":"native-" + self.path.split("/")[-1].split("2")[0]}}); return
+            if self.path == "/ent/v2/text2video":
+                assert self.headers["Authorization"] == "Token k"
+                self._json(200,{"task_id":"vidu"}); return
+            if self.path == "/v1/video_generation":
+                self._json(200,{"task_id":"hailuo"}); return
+            if self.path == "/v1beta/models/m-img:predictLongRunning":
+                assert self.headers["x-goog-api-key"] == "k"
+                self._json(200,{"name":"operations/gemini"}); return
+            if self.path == "/v1/videos/image2video":
+                assert json.loads(self._raw_body)["image"] == "YWJj"
+                self._json(200,{"data":{"task_id":"kling"}}); return
+            if self.path.startswith("/jimeng/?Action=CVSync2AsyncSubmitTask"):
+                assert json.loads(self._raw_body)["frames"] == 121
+                self._json(200,{"data":{"task_id":"jimeng"}}); return
+            if self.path.startswith("/jimeng/?Action=CVSync2AsyncGetResult"):
+                assert json.loads(self._raw_body)["task_id"] == "jimeng"
+                self._json(200,{"code":10000,"data":{"status":"done","video_url":"https://example.test/j"}}); return
+            if self.path.startswith("/publishers/google/models/m-img:"):
+                op = "projects/p/locations/us/publishers/google/models/m-img/operations/vertex"
+                if self.path.endswith(":predictLongRunning"):
+                    self._json(200,{"name":op}); return
+                assert json.loads(self._raw_body)["operationName"] == op
+                self._json(200,{"name":op,"done":True,"response":{"videos":[{"bytesBase64Encoded":"YWJj"}]}}); return
+            if self.path == "/v1/images/edits":
+                assert b'name="image"' in self._raw_body
+                self._json(200, {"data":[{"b64_json":"YWJj"},{"url":"https://example.test/image"}]}); return
+            if self.path == "/v1/videos":
+                rid = "form" if "multipart" in self.headers.get("Content-Type","") else json.loads(self._raw_body)["prompt"]
+                self._json(202, {"id":rid,"status":"queued"}); return
+            if self.path == "/v1/videos/ok/remix":
+                assert json.loads(self._raw_body) == {"prompt":"remix"}
+                self._json(200, {"id":"child","status":"queued"}); return
+            if self.path == "/v1/videos/stop/cancel":
+                self._json(200, {"id":"stop","status":"cancelled"}); return
+            if self.path == "/api/v3/contents/generations/tasks":
+                prompt=json.loads(self._raw_body)["content"][0]["text"]
+                if prompt in ("vtoken","vtoken-fail"):
+                    self._json(200,{"id":prompt}); return
+                assert prompt == "ark"
+                self._json(200, {"id":"ark1"}); return
             if MODE == "mail":
                 # 自定义 HTTP 邮件厂商：记下最后一封（含鉴权头），/last-mail 给 harness 读验证码
                 global _last_mail
@@ -145,6 +296,14 @@ class H(BaseHTTPRequestHandler):
                 self._bigstream(); return
             if MODE == "midabort":
                 self._midabort(); return
+            if MODE == "review":
+                reply = {"id": "r1", "object": "chat.completion", "model": body["model"],
+                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}
+                if body["model"] == "m-cache":
+                    reply["usage"] = {"prompt_tokens": 1000, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 1000}}
+                if body["model"] == "m-zero":
+                    reply["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+                self._json(200, reply); return
             if MODE == "slowok":
                 # 慢响应：拖长首响应时间，制造「请求在途」窗口（供在途改价等场景）
                 time.sleep(float(os.environ.get("SLOW_DELAY", "2")))
@@ -207,11 +366,67 @@ class H(BaseHTTPRequestHandler):
                     "model": body.get("model", "?"),
                     "usage": {"prompt_tokens": 7, "total_tokens": 7},
                 }); return
+            if self.path == "/v1/chat/completions" and body.get("model") == "cmp12":
+                assert len(body["prompt_cache_key"]) == 64 and body["prompt_cache_retention"] == "24h" and "neton" not in body
+                self._json(200, {"choices":[{"message":{"role":"assistant","content":"cached-ok"}}],
+                    "usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":20}}); return
+            if self.path == "/v1/responses/compact":
+                assert "max_tokens" not in body and "max_output_tokens" not in body
+                self._json(200, {"id":"cmp","output":[{"type":"compaction","encrypted_content":"opaque"}],
+                    "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},
+                             "output_tokens":20,"output_tokens_details":{"reasoning_tokens":12}}}); return
+            if self.path == "/v1/moderations":
+                decision = {"flagged": True,"categories":{"hate":True},"category_scores":{"hate":0.8}}
+                self._json(200, {"id":"mod","model":body["model"],"results":[] if body["input"]=="bad" else [decision]}); return
+            if self.path == "/compatible-mode/v1/chat/completions":
+                assert body.get("enable_thinking") is True and body.get("thinking_budget")==2048
+                assert "neton" not in body and "reasoning_effort" not in body
+                self._json(200, {"choices":[{"message":{"role":"assistant","content":"thinking-ok"}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":5}}); return
+            if self.path == "/api/chat":
+                assert body["options"]["num_predict"] == 1000
+                result = {"done":True,"message":{"role":"assistant","content":"ollama-ok"},"eval_count":5,"prompt_eval_count":10}
+                if stream:
+                    self.send_response(200); self.send_header("Content-Type","application/x-ndjson"); self.end_headers()
+                    self.wfile.write((json.dumps(result)+"\n").encode()); self.wfile.flush(); self.close_connection=True
+                else:
+                    self._json(200,result)
+                return
+            if self.path in ("/api/v1/services/aigc/text2image/image-synthesis",
+                              "/api/v1/services/aigc/image2image/image-synthesis",
+                              "/api/v1/services/aigc/image-generation/generation"):
+                assert self.headers.get("X-DashScope-Async") == "enable"
+                assert self.headers.get("Authorization") == "Bearer k"
+                src,params = body["input"],body["parameters"]
+                if "/image2image/" in self.path:
+                    assert src["function"] == "description_edit_with_mask"
+                    assert src["base_image_url"] == "data:image/png;base64,YWJj"
+                    assert src["mask_image_url"] == "data:image/png;base64,ZGVm"
+                    assert params["strength"] == 0.5
+                    prompt = "mask"
+                elif "/image-generation/" in self.path:
+                    assert params["enable_interleave"] is False and params["thinking_mode"] is False
+                    assert src["messages"][0]["content"][0]["image"] == "data:image/png;base64,YWJj"
+                    prompt = "modern"
+                else:
+                    assert body["model"] == "wan2.5-t2i-preview"
+                    prompt = src["prompt"]
+                    if prompt == "partial":
+                        assert params["size"] == "1280*720" and params["n"] == 2 and src["negative_prompt"] == "noise"
+                self._json(200,{"output":{"task_id":"wanfixture-"+prompt,"task_status":"PENDING"}}); return
+            if self.path == "/api/v1/services/aigc/multimodal-generation/generation":
+                parts = body["input"]["messages"][0]["content"]
+                if parts[-1]["text"] == "edit":
+                    assert parts[0]["image"] == "data:image/png;base64,YWJj"
+                self._json(200, {"output":{"results":[{"url":"https://cdn.example/test.png"}]}}); return
             if self.path == "/v1/rerank":
                 # Jina / Cohere 形状：results + usage.total_tokens（没有 prompt/completion 之分）
                 docs = body.get("documents", [])
                 self._json(200, {"model": body.get("model", "?"), "results": [{"index": i, "relevance_score": 0.9 - i * 0.1} for i in range(len(docs))],
                                  "usage": {"total_tokens": 77}}); return
+            if self.path == "/v1/images/generations" and body.get("prompt") == "metered-image":
+                assert "max_tokens" not in body
+                self._json(200,{"data":[{"b64_json":"YWJj"}],"usage":{"input_tokens":10,"output_tokens":20}}); return
             if self.path == "/v1/images/generations":
                 # DALL·E 形状：没有 usage，网关只能按次计价
                 self._json(200, {"created": 1, "data": [{"url": "http://127.0.0.1/x.png", "revised_prompt": body.get("prompt", "")}]}); return

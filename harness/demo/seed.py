@@ -89,12 +89,12 @@ for name, models, disc, prio, caps in CHANNELS:
     if name in have:
         continue
     adm("POST", "/gateway/channel/create", {"name": name, "type": "openai_compatible", "baseUrl": UPSTREAM, "groups": "default,enterprise",
-                                           "models": ",".join(models), "capabilities": caps, "priority": prio, "weight": 1,
-                                           "costSource": "official", "costDiscount": disc, "keys": ["sk-demo-" + uuid.uuid4().hex[:12]]})
+                                           "models": "", "capabilities": caps, "priority": prio, "weight": 1,
+                                           "costSource": "official", "keys": ["sk-demo-" + uuid.uuid4().hex[:12]]})
 chan = {c["name"]: c["id"] for c in adm("GET", "/gateway/channel/list")}
 for m, *_ in MODELS:
-    routes = [chan[n] for n, ms, *_ in CHANNELS if m in ms]
-    adm("PUT", "/gateway/channel/model-routes", {"model": m, "routes": [{"channelId": c, "upstreamModel": None} for c in routes]})
+    routes = [{"channelId": chan[n], "upstreamModel": None, "costDiscount": disc} for n, ms, disc, *_ in CHANNELS if m in ms]
+    adm("PUT", "/gateway/channel/model-routes", {"model": m, "routes": routes})
 
 print("[兑换码] 一批活动码")
 adm("POST", "/gateway/redemption/generate", {"quotaMicro": 10_000_000, "count": 20, "note": "新用户活动"})
@@ -170,7 +170,7 @@ WITH r AS (SELECT id, (power(random(), 1.6) * 6.8 * 86400000)::bigint AS back FR
 UPDATE gateway_usage_logs l SET created_at = l.created_at - r.back FROM r WHERE l.id = r.id;
 WITH r AS (SELECT id, (power(random(), 1.6) * 6.8 * 86400000)::bigint AS back FROM gateway_settlements)
 UPDATE gateway_settlements s SET created_at = s.created_at - r.back, updated_at = s.created_at - r.back FROM r WHERE s.id = r.id;
-UPDATE pay_consumption_transactions t SET created_at = s.created_at
+UPDATE finance_consumption_transactions t SET created_at = s.created_at
   FROM gateway_settlements s WHERE t.ref = 'settlement:' || s.settlement_id;
 """
     out = subprocess.run(PSQL.split() + ["-c", sql], capture_output=True, text=True)

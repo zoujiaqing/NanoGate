@@ -75,8 +75,8 @@ q() { PGOPTIONS="${PGOPTIONS:-} -c netonapi.harness_seed_discounts=on" psql -U "
 rc() { redis-cli -p "$REDIS_PORT" -n "$REDIS_DB" "$@" 2>/dev/null; }
 rksum() { local k v s=0; for k in $(rc --scan --pattern "$1"); do v=$(rc get "$k"); s=$((s + ${v:-0})); done; echo "$s"; }
 rkdel() { local k; for k in $(rc --scan --pattern "$1"); do rc del "$k" >/dev/null; done; }
-seed_reset() { q "TRUNCATE gateway_channels,gateway_channel_keys,gateway_channel_model_costs,gateway_channel_model_discounts,gateway_model_prices,gateway_usage_logs,pay_consumption_transactions,gateway_settlements RESTART IDENTITY;
-  UPDATE pay_consumption_accounts SET balance=100000000, reserved_balance=0, version=version WHERE user_id=1;
+seed_reset() { q "TRUNCATE gateway_channels,gateway_channel_keys,gateway_channel_model_costs,gateway_channel_model_discounts,gateway_model_prices,gateway_usage_logs,finance_consumption_transactions,gateway_video_jobs,gateway_media_rates,gateway_settlements RESTART IDENTITY;
+  UPDATE finance_consumption_accounts SET balance=100000000, reserved_balance=0, version=version WHERE user_id=1;
   UPDATE gateway_tokens SET quota_used=0, quota_reserved=0, quota_budget=NULL WHERE key_hash='$TOKEN_HASH';" >/dev/null; }
 
 # fake 是后台拉起的，bind 需要时间；以前每个调用点靠 `sleep 1` 等它，机器一忙就踩空。
@@ -137,6 +137,8 @@ open(p,'w').write(s)
 PYEOF
 # simulate 只在显式声明的 dev/local/test 环境放行（system 的 requireSimulationAllowed，否则启动即 fail-fast）。
 export NETON_ENV=test
+# 仅允许本次隔离回归使用沙箱，具体场景仍由 payment.mock.enabled 控制。
+export NETON_PAYMENT_ALLOW_MOCK=true
 cat > "$WORK/config/database.conf" <<EOF
 [default]
 driver = "POSTGRESQL"
@@ -167,6 +169,11 @@ if command -v redis-server >/dev/null 2>&1; then
 else
   echo "  ⚠️  未安装 redis-server（brew install redis）：限流退化为进程内计数，S24 跳过" >&2
 fi
+# 升级演练只使用本次新建的测试库。指定同平台旧二进制时先建立旧版 schema。
+if [ -n "${NETONAPI_MIGRATE_FROM:-}" ]; then
+  [[ "$NETONAPI_MIGRATE_FROM" = /* && -x "$NETONAPI_MIGRATE_FROM" ]] || { echo "NETONAPI_MIGRATE_FROM 需要可执行文件绝对路径"; exit 2; }
+  ( cd "$WORK" && "$NETONAPI_MIGRATE_FROM" migrate up >"$LOGS/migrate-from.log" 2>&1 ) || { echo "旧版建库失败"; exit 1; }
+fi
 if ! ( cd "$WORK" && "$APP" migrate up >"$LOGS/migrate.log" 2>&1 ); then
   # NETON-DB-VARIANT mismatch 不是 database.conf 写错，而是链进二进制的 sqlx4k variant 不对，
   # 成因见上面 link_app 的注释。两种形状都实测过：link 重跑了、但吃到别人留下的 klib（04:59）；
@@ -190,6 +197,11 @@ if ! ( cd "$WORK" && "$APP" migrate up >"$LOGS/migrate.log" 2>&1 ); then
     echo "migrate failed, see $LOGS/migrate.log"; tail -3 "$LOGS/migrate.log"; exit 1
   fi
 fi
+if [ -n "${NETONAPI_MIGRATE_FROM:-}" ]; then
+  ( cd "$WORK" && "$APP" migrate up >"$LOGS/migrate-repeat.log" 2>&1 ) &&
+    ! grep -q '^APPLIED ' "$LOGS/migrate-repeat.log" || { echo "重复迁移有误"; exit 1; }
+fi
+psql -U "$PGUSER" -d "$DB" -Xq -v ON_ERROR_STOP=1 -f "$HERE/split-refund.sql" || exit 1
 # 旧场景用 SQL 造已启用的测试渠道。只在本脚本的 SQL 会话内把夹具成本写入模型倍率表。
 psql -U "$PGUSER" -d "$DB" -Xq -v ON_ERROR_STOP=1 <<'SQL' || exit 1
 CREATE FUNCTION seed_harness_channel_discounts() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -219,7 +231,7 @@ SQL
 # 提供」，全仓 SQL 里根本没有那条 INSERT —— 它把一次「能不能开户」的排查带偏了很久。
 # 顺带记下相关事实：account_users_id_seq 由迁移 setval 到 GREATEST(MAX(id),10000)，所以 S26 显式
 # 插的 id=1 与 sms-login 自动注册取到的号（10000 起）不会撞。
-q "INSERT INTO pay_consumption_accounts (user_id,balance,version,created_at,updated_at) VALUES (1,100000000,0,0,0) ON CONFLICT (user_id) DO UPDATE SET balance=100000000;
+q "INSERT INTO finance_consumption_accounts (user_id,balance,version,created_at,updated_at) VALUES (1,100000000,0,0,0) ON CONFLICT (user_id) DO UPDATE SET balance=100000000;
    INSERT INTO gateway_tokens (user_id,name,key_hash,key_display,status,deleted,created_at,updated_at) VALUES (1,'harness','$TOKEN_HASH','sk-harn****0000',1,0,0,0) ON CONFLICT (key_hash) DO NOTHING;" >/dev/null
 
 # 网关启动/停止：boot_app 可带 env 覆盖（S22 验证全局加价率与毛利下限），故 APP_PID 单独记录以便中途重启。
@@ -264,8 +276,8 @@ seq 1 20 | xargs -P 20 -I{} curl -s --max-time 15 -o /dev/null -X POST "$U/v1/ch
 # 不同笔数上的画面 —— 看起来像账务不一致，其实只是还没落完。等 20 行日志到位再读。
 n1=$(wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE user_id=1" 20 50)
 sc=$(q "SELECT COALESCE(SUM(charged),0) FROM gateway_usage_logs WHERE user_id=1")
-sd=$(q "SELECT -COALESCE(SUM(amount),0) FROM pay_consumption_transactions WHERE user_id=1 AND type='consume'")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+sd=$(q "SELECT -COALESCE(SUM(amount),0) FROM finance_consumption_transactions WHERE user_id=1 AND type='consume'")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 tu=$(q "SELECT quota_used FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 [ "$sc" = "150000" ] && [ "$sc" = "$sd" ] && [ "$sc" = "$bd" ] && [ "$sc" = "$tu" ] \
   && pass "20 并发 → charged=$sc == debit=$sd == balanceΔ=$bd == quotaUsed=$tu" \
@@ -295,8 +307,8 @@ curl -sN --max-time 1 -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{
 # 等结算落库再核对（固定 sleep 3 在机器忙时会读到空行，偶发误报）
 wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-pr'" 1 50 >/dev/null
 lc=$(q "SELECT charged FROM gateway_usage_logs WHERE request_model='m-pr' ORDER BY id DESC LIMIT 1")
-ta=$(q "SELECT -amount FROM pay_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+ta=$(q "SELECT -amount FROM finance_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 tu=$(q "SELECT quota_used FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 [ "$lc" = "5000" ] && [ "$ta" = "5000" ] && [ "$bd" = "5000" ] && [ "$tu" = "5000" ] \
   && pass "断连真实扣款四项一致 charged=$lc == debit=$ta == balanceΔ=$bd == quotaUsed=$tu" \
@@ -308,11 +320,17 @@ inf=-1; for i in $(seq 1 30); do
   [ "$inf" = "0" ] && break; sleep 0.5
 done
 [ "$inf" = "0" ] && pass "断连后上游在途归零（producer 已拆除，无残留）" || fail "producer 残留：上游 fake 在途=$inf"
+[ "$(q "SELECT stream FROM gateway_settlements WHERE request_model='m-pr'")" = 1 ] &&
+  [ "$(q "SELECT stream FROM gateway_usage_logs WHERE request_model='m-pr'")" = 1 ] &&
+  pass "客户端断连：结算和用量日志均保留 stream=1" || fail "断连流式标记丢失"
 # 复核：断连后服务端仍能立即服务新请求
 fake ok 9991; sleep 1
 q "UPDATE gateway_channels SET base_url='http://127.0.0.1:9991' WHERE name='big'; UPDATE gateway_model_prices SET per_request_price=NULL, input_price='1', output_price='1' WHERE model='m-pr';" >/dev/null
 code=$(timeout 8 curl -s --max-time 8 -o /dev/null -w "%{http_code}" -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-pr","messages":[]}')
 [ "$code" = "200" ] && pass "断连后服务端立即响应新请求（无 producer 挂起）" || fail "断连后服务端异常/挂起 code=$code"
+
+[ "$(q "SELECT count(*) FROM gateway_settlements WHERE request_model='m-pr' AND stream=0 AND status='FINALIZED'")" = 1 ] &&
+  pass "非流式请求保持 stream=0" || fail "非流式标记错误"
 
 # ══ S4 401/403 禁用 Key；429 不禁用 ══
 echo "[S4] 401/403 禁用 / 429 不禁用"
@@ -355,11 +373,11 @@ seed_reset; fake bigstream 9920; sleep 1
 q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES ('td','openai_compatible','http://127.0.0.1:9920','default','m-td',1,1,1,30000,90000,'1.0',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='td'),'k',1,0,0,0,0);
    INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_price,cache_write_price,per_request_price,default_max_output_tokens,source,deleted,created_at,updated_at) VALUES ('m-td','0','0','0','0',5000,5000,'manual',0,0,0);" >/dev/null
-b0=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+b0=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 ( curl -sN --max-time 2 -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-td","stream":true,"messages":[]}' >/dev/null 2>&1 ) & CURL_PID=$!
 sleep 0.6; q "DELETE FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'" >/dev/null; wait "$CURL_PID"; sleep 2
 lc=$(q "SELECT charged FROM gateway_usage_logs WHERE request_model='m-td' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT $b0-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT $b0-balance FROM finance_consumption_accounts WHERE user_id=1")
 warn=$(grep -c "token deleted mid-request" "$WORK/logs/all.log")
 [ -n "$lc" ] && [ "$lc" = "$bd" ] && [ "$warn" -ge 1 ] && pass "token 删后账户三项一致 charged=$lc balanceΔ=$bd + warn" || fail "token 删账务错: charged=$lc balanceΔ=$bd warn=$warn"
 q "INSERT INTO gateway_tokens (user_id,name,key_hash,key_display,status,deleted,created_at,updated_at) VALUES (1,'harness','$TOKEN_HASH','sk-harn****0000',1,0,0,0) ON CONFLICT DO NOTHING" >/dev/null
@@ -371,12 +389,12 @@ q "INSERT INTO gateway_tokens (user_id,name,key_hash,key_display,status,deleted,
 # 注：裸首建 balance=0，被 balance<=0 预检拒为 429（正确的后付费语义，需先授信）；计费四项不变量已由 S1 覆盖。
 echo "[S7] 首建账户并发"
 seed_reset; fake ok 9910; sleep 1
-q "DELETE FROM pay_consumption_accounts WHERE user_id=1;
+q "DELETE FROM finance_consumption_accounts WHERE user_id=1;
    INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES ('c-new','openai_compatible','http://127.0.0.1:9910','default','m-new',1,1,1,30000,90000,'1.0',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-new'),'k',1,0,0,0,0);
    INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_price,cache_write_price,default_max_output_tokens,source,deleted,created_at,updated_at) VALUES ('m-new','2.5','10','0','0',5000,'manual',0,0,0);" >/dev/null
 codes=$(seq 1 20 | xargs -P 20 -I{} curl -s --max-time 15 -o /dev/null -w "%{http_code}\n" -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-new","messages":[]}')
-rows=$(q "SELECT COUNT(*) FROM pay_consumption_accounts WHERE user_id=1")
+rows=$(q "SELECT COUNT(*) FROM finance_consumption_accounts WHERE user_id=1")
 n500=$(printf '%s\n' "$codes" | grep -c '^500')
 nresp=$(printf '%s\n' "$codes" | grep -cE '^[0-9]{3}')
 [ "$rows" = "1" ] && [ "$n500" = "0" ] && [ "$nresp" = "20" ] \
@@ -390,8 +408,8 @@ q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weigh
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-idem'),'k',1,0,0,0,0);
    INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_price,cache_write_price,default_max_output_tokens,source,deleted,created_at,updated_at) VALUES ('m-idem','1','1','0','0',5000,'manual',0,0,0);" >/dev/null
 h8=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-idem","messages":[]}'); sleep 1
-ref=$(q "SELECT ref FROM pay_consumption_transactions WHERE type='consume' ORDER BY id DESC LIMIT 1")
-b1=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+ref=$(q "SELECT ref FROM finance_consumption_transactions WHERE type='consume' ORDER BY id DESC LIMIT 1")
+b1=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 if [ "$h8" != "200" ] || [ -z "$ref" ]; then
   # 前置不成立就**别**去断言幂等：请求没成功就不会有 consume 台账，ref 为空会让下面那条手插的
   # ref='' 既不撞唯一约束、又数出 cnt=1、余额也不动 —— 症状跟「约束失效」完全一样。
@@ -399,16 +417,16 @@ if [ "$h8" != "200" ] || [ -z "$ref" ]; then
   fail "S8 前置没成立：relay HTTP=$h8(期望200)、consume ref='${ref:-空}' —— 请求没成功，幂等约束与结算终态这次都没被测到（不是约束失效）"
 else
   # 重放：手动以同一 ref 再插一条台账 → 唯一约束应拒绝（模拟重试/outbox 重放不重复扣）
-  duperr=$(psql -U "$PGUSER" -d "$DB" -tAc "INSERT INTO pay_consumption_transactions (user_id,type,amount,balance_after,ref,created_at) VALUES (1,'consume',-9999,0,'$ref',0)" 2>&1)
-  cnt=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$ref'")
-  b2=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+  duperr=$(psql -U "$PGUSER" -d "$DB" -tAc "INSERT INTO finance_consumption_transactions (user_id,type,amount,balance_after,ref,created_at) VALUES (1,'consume',-9999,0,'$ref',0)" 2>&1)
+  cnt=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$ref'")
+  b2=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
   { grep -qiE "duplicate|unique|uk_gateway_quota_tx_ref" <<< "$duperr"; } && rejected=1 || rejected=0
   [ "$rejected" = "1" ] && [ "$cnt" = "1" ] && [ "$b1" = "$b2" ] \
     && pass "重复 ref 被唯一约束拒绝(ref=$ref)、台账唯一(cnt=1)、余额不变" \
     || fail "幂等约束失效: ref=$ref rejected=$rejected cnt=$cnt bal=${b1}->${b2}"
   # settlement 终态：FINALIZED + 预留归零（V004-durable-settlement-design 的核心不变量）
   st=$(q "SELECT status FROM gateway_settlements ORDER BY id DESC LIMIT 1")
-  rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+  rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
   qr=$(q "SELECT quota_reserved FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
   [ "$st" = "FINALIZED" ] && [ "$rb" = "0" ] && [ "$qr" = "0" ] \
     && pass "settlement 终态 FINALIZED、预留归零(account=$rb token=$qr)" \
@@ -429,8 +447,8 @@ mchunks=$(printf '%s\n' "$resp" | grep -c "^data:")
 fakedone=$(printf '%s\n' "$resp" | grep -c "\[DONE\]")
 st=$(q "SELECT status FROM gateway_usage_logs WHERE request_model='m-mid' ORDER BY id DESC LIMIT 1")
 lc=$(q "SELECT charged FROM gateway_usage_logs WHERE request_model='m-mid' ORDER BY id DESC LIMIT 1")
-ta=$(q "SELECT -amount FROM pay_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+ta=$(q "SELECT -amount FROM finance_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 tu=$(q "SELECT quota_used FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 fc=$(q "SELECT fail_count FROM gateway_channel_keys WHERE channel_id=$(CID c-mid)")
 inflight=$(curl -s --max-time 2 "http://127.0.0.1:9901/inflight" | python3 -c "import sys,json;print(json.load(sys.stdin).get('inflight',-1))" 2>/dev/null)
@@ -440,6 +458,13 @@ dur=$((t1 - t0))
   && [ "$fc" -ge 1 ] && [ "$inflight" = "0" ] && [ "$dur" -le 10 ] \
   && pass "midstream partial: 收 ${mchunks} 块无伪造[DONE]、status=partial、四项=${lc} 一致、Key失败=${fc}、在途=0、${dur}s 结束" \
   || fail "midstream partial 异常: chunks=$mchunks 伪DONE=$fakedone status=$st charged=$lc ta=$ta bd=$bd tu=$tu keyFail=$fc inflight=$inflight dur=${dur}s"
+# token 计费无 usage 时直接进入复核，跳过正常的 FINALIZE_PENDING 写入。
+q "UPDATE gateway_model_prices SET per_request_price=NULL, input_price='1', output_price='1' WHERE model='m-mid'" >/dev/null
+curl -sN --max-time 10 -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-mid","stream":true,"messages":[]}' >/dev/null
+[ "$(wait_rows "SELECT count(*) FROM gateway_settlements WHERE request_model='m-mid' AND status='MANUAL_REVIEW' AND stream=1 AND charged=0" 1 50)" = 1 ] &&
+  [ "$(q "SELECT count(*) FROM gateway_usage_logs WHERE request_model='m-mid' AND stream=1 AND status='partial'")" = 1 ] &&
+  pass "无用量截断进入复核时保留 stream=1，不重复计费" || fail "截断标记/复核异常 $(q "SELECT status,stream,charged FROM gateway_settlements WHERE request_model='m-mid'")"
+
 
 # ══ S10 429 → 渠道 cooldown 退避并排除 ══
 echo "[S10] 429 渠道 cooldown"
@@ -466,23 +491,23 @@ q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weigh
 # 模拟「usage 已落库但 finalize 未完成」：把已 FINALIZED 的记录退回 FINALIZE_PENDING 并撤销其账务效果
 curl -s --max-time 15 -o /dev/null -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-wk","messages":[]}'; sleep 1
 sid=$(q "SELECT settlement_id FROM gateway_settlements ORDER BY id DESC LIMIT 1")
-q "DELETE FROM gateway_usage_logs; DELETE FROM pay_consumption_transactions;
-   UPDATE pay_consumption_accounts SET balance=100000000, reserved_balance=7000 WHERE user_id=1;
+q "DELETE FROM gateway_usage_logs; DELETE FROM finance_consumption_transactions;
+   UPDATE finance_consumption_accounts SET balance=100000000, reserved_balance=7000 WHERE user_id=1;
    UPDATE gateway_tokens SET quota_used=0, quota_reserved=7000 WHERE key_hash='$TOKEN_HASH';
    UPDATE gateway_settlements SET status='FINALIZE_PENDING', lease_owner=NULL, lease_until=0, next_retry_at=0, attempts=0 WHERE settlement_id='$sid';" >/dev/null
 JWT=$(curl -s --max-time 30 -X POST "$U/admin/system/auth/login" -H "$CT" -d '{"username":"admin","password":"admin123"}' | python3 -c "import sys,json;print(json.load(sys.stdin).get('data',{}).get('accessToken',''))" 2>/dev/null)
 tick=$(curl -s --max-time 15 -X POST "$U/admin/gateway/settlement/tick" -H "Authorization: Bearer $JWT" -H "$CT" -d '{}')
 st=$(q "SELECT status FROM gateway_settlements WHERE settlement_id='$sid'")
 lc=$(q "SELECT COALESCE(SUM(charged),0) FROM gateway_usage_logs")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
-rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
+rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 qr=$(q "SELECT quota_reserved FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 [ "$st" = "FINALIZED" ] && [ "$lc" = "7000" ] && [ "$bd" = "7000" ] && [ "$rb" = "0" ] && [ "$qr" = "0" ] \
   && pass "worker 重放 FINALIZE_PENDING → FINALIZED、补记 charged=${lc}、扣款=${bd}、预留归零" \
   || fail "worker 重放失败: status=$st charged=$lc balanceΔ=$bd reserved=$rb/$qr tick=$tick"
 # 再 tick 一次必须幂等（不重复扣费）
 curl -s --max-time 15 -o /dev/null -X POST "$U/admin/gateway/settlement/tick" -H "Authorization: Bearer $JWT" -H "$CT" -d '{}'
-bd2=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd2=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$bd2" = "7000" ] && pass "worker 重复 tick 幂等（扣款仍=${bd2}）" || fail "worker 重复 tick 重复扣费: $bd -> $bd2"
 
 # ══ S12 worker TTL：RESERVED 自动释放 / UPSTREAM_STARTED 转人工（C1、C2）══
@@ -490,15 +515,15 @@ echo "[S12] worker TTL 恢复"
 seed_reset
 q "INSERT INTO gateway_settlements (settlement_id,user_id,token_id,request_model,endpoint,status,reserved_amount,pricing_snapshot,created_at,updated_at)
    VALUES ('ttlreserved00000000000000000000',1,(SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'),'m-x','/v1/chat/completions','RESERVED',4000,'{}',0,0),
-          ('ttlstarted000000000000000000000',1,(SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'),'m-x','/v1/chat/completions','UPSTREAM_STARTED',6000,'{}',0,0);
-   UPDATE pay_consumption_accounts SET reserved_balance=10000 WHERE user_id=1;
+          ('ttlstarted000000000000000000000',1,(SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'),'m-x','/v1/chat/completions','UPSTREAM_STARTED',6000,'{}',(extract(epoch FROM now())*1000)::bigint-2400000,0);
+   UPDATE finance_consumption_accounts SET reserved_balance=10000 WHERE user_id=1;
    UPDATE gateway_tokens SET quota_reserved=10000 WHERE key_hash='$TOKEN_HASH';" >/dev/null
-curl -s --max-time 15 -o /dev/null -X POST "$U/admin/gateway/settlement/tick" -H "Authorization: Bearer $JWT" -H "$CT" -d '{"reserveTtlMs":1,"upstreamTtlMs":1}'
+curl -s --max-time 15 -o /dev/null -X POST "$U/admin/gateway/settlement/tick" -H "Authorization: Bearer $JWT" -H "$CT" -d '{}'
 s1=$(q "SELECT status FROM gateway_settlements WHERE settlement_id='ttlreserved00000000000000000000'")
 s2=$(q "SELECT status FROM gateway_settlements WHERE settlement_id='ttlstarted000000000000000000000'")
 ra=$(q "SELECT retry_action FROM gateway_settlements WHERE settlement_id='ttlstarted000000000000000000000'")
-rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
-bal=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
+bal=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 # RESERVED 释放 4000 → 剩 6000 仍被 UPSTREAM_STARTED 持有（不自动退款）；余额未被扣
 [ "$s1" = "RELEASED" ] && [ "$s2" = "MANUAL_REVIEW" ] && [ "$ra" = "FINALIZE" ] && [ "$rb" = "6000" ] && [ "$bal" = "100000000" ] \
   && pass "TTL：RESERVED→RELEASED(释放4000)、UPSTREAM_STARTED→MANUAL_REVIEW(保留6000不退款)、余额未动" \
@@ -638,8 +663,8 @@ q "UPDATE gateway_model_prices SET input_price='25', output_price='100' WHERE mo
 wait "$CURL_PID"; sleep 1
 code=$(cat /tmp/s17-code.$$ 2>/dev/null); rm -f /tmp/s17-code.$$
 lc=$(q "SELECT charged FROM gateway_usage_logs WHERE request_model='m-snap' ORDER BY id DESC LIMIT 1")
-ta=$(q "SELECT -amount FROM pay_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+ta=$(q "SELECT -amount FROM finance_consumption_transactions WHERE ref LIKE 'settlement:%' ORDER BY id DESC LIMIT 1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 tu=$(q "SELECT quota_used FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 q "UPDATE gateway_groups SET ratio='1.0' WHERE code='default';" >/dev/null   # 还原倍率，不污染后续场景/库状态
 # 这里按 code 而不是 name 找组：V002 之后 name 只是显示名（S27 就会改它），
@@ -648,11 +673,8 @@ q "UPDATE gateway_groups SET ratio='1.0' WHERE code='default';" >/dev/null   # �
   && pass "在途改价/改倍率仍按预留快照计费 charged=${lc}（重查价表会扣 150000）、四项一致" \
   || fail "在途改价计费错: code=$code charged=${lc} debit=${ta} balanceΔ=${bd} quotaUsed=${tu}（期望 7500）"
 
-# ══ S18 快照损坏不得按实时价扣款 → MANUAL_REVIEW 保留预留（V004-durable-settlement-design §7.1）══
-# 注入点：渠道 cost_discount 坏值。模型价在入口就要过售价轨校验（坏价走 S19），渠道折扣却是 T2
-# 才并入快照的，坏值因此能「合法」写进快照；bill() 严格校验四要素必须拒绝：不扣款、不写台账/
-# usage log、不释放预留、转 MANUAL_REVIEW + 高优告警。修复前：坏字段被默认值补齐或回退实时价。
-echo "[S18] 快照损坏转人工、预留保留"
+# S18 渠道折扣损坏必须在发往上游之前拒绝，不占用资金。
+echo "[S18] 非法采购折扣阻断"
 seed_reset; fake ok 9906; sleep 1
 q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES ('c-crp','openai_compatible','http://127.0.0.1:9906','default','m-crp',1,1,1,30000,90000,'{corrupted',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-crp'),'k',1,0,0,0,0);
@@ -661,16 +683,14 @@ code=$(curl -s --max-time 20 -o /dev/null -w "%{http_code}" -X POST "$U/v1/chat/
 sleep 1   # 非流式先响应后计费，等结算落库
 st=$(q "SELECT status FROM gateway_settlements WHERE request_model='m-crp' ORDER BY id DESC LIMIT 1")
 ra=$(q "SELECT retry_action FROM gateway_settlements WHERE request_model='m-crp' ORDER BY id DESC LIMIT 1")
-rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 qr=$(q "SELECT quota_reserved FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 nlog=$(q "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-crp'")
-ntx=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='consume'")
-alert=$(grep -c "pricing snapshot invalid" "$WORK/logs/all.log" 2>/dev/null)
-[ "$code" = "200" ] && [ "$st" = "MANUAL_REVIEW" ] && [ "$ra" = "FINALIZE" ] \
-  && [ "${rb:-0}" -gt 0 ] && [ "${qr:-0}" -gt 0 ] && [ "$bd" = "0" ] && [ "$nlog" = "0" ] && [ "$ntx" = "0" ] && [ "${alert:-0}" -ge 1 ] \
-  && pass "快照损坏：客户端 200、转 MANUAL_REVIEW(action=${ra})、预留保留(account=${rb} token=${qr})、未扣款(balanceΔ=${bd}/台账=${ntx}/日志=${nlog})、告警=${alert}" \
-  || fail "快照损坏语义错: code=${code} status=${st} action=${ra} 预留=${rb}/${qr} balanceΔ=${bd} usageLogs=${nlog} consumeTx=${ntx} alert=${alert}"
+ntx=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='consume'")
+[ "$code" = "503" ] && [ "$st" = "RELEASED" ] && [ "$rb/$qr/$bd/$nlog/$ntx" = "0/0/0/0/0" ] \
+  && pass "非法采购折扣在上游调用前拒绝，双预留、扣款、日志及流水均为零" \
+  || fail "非法采购折扣: code=$code status=$st reserved=$rb/$qr delta=$bd logs=$nlog consume=$ntx"
 
 # ══ S19 坏价入口 fail-fast：绝不带病进 reserve（双轨计价）══
 # cache_read_price 坏值在入口解析售价轨时就被拒：500 model_pricing_invalid、零 settlement、零预留。
@@ -684,9 +704,9 @@ q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weigh
 code=$(curl -s --max-time 20 -o /tmp/s19-body.$$ -w "%{http_code}" -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-bad","messages":[]}')
 body=$(cat /tmp/s19-body.$$ 2>/dev/null); rm -f /tmp/s19-body.$$
 ns=$(q "SELECT COUNT(*) FROM gateway_settlements")
-rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 qr=$(q "SELECT quota_reserved FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 nlog=$(q "SELECT COUNT(*) FROM gateway_usage_logs")
 ec=$(echo "$body" | grep -c "model_pricing_invalid")
 alert=$(grep -c "model pricing invalid" "$WORK/logs/all.log" 2>/dev/null)
@@ -713,7 +733,7 @@ sco=$(q "SELECT cost FROM gateway_settlements WHERE request_model='m-sale' ORDER
 rs=$(q "SELECT reserved_amount FROM gateway_settlements WHERE request_model='m-sale' ORDER BY id DESC LIMIT 1")
 lc=$(q "SELECT charged FROM gateway_usage_logs WHERE request_model='m-sale' ORDER BY id DESC LIMIT 1")
 lco=$(q "SELECT cost FROM gateway_usage_logs WHERE request_model='m-sale' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 tu=$(q "SELECT quota_used FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 cat5=$(curl -s --max-time 10 "$U/app/gateway/model/list" | grep -c '"inputPrice":"5"')
 inv=$(grep -c "margin inversion" "$WORK/logs/all.log" 2>/dev/null)
@@ -752,7 +772,7 @@ sleep 1
 sc=$(q "SELECT charged FROM gateway_settlements WHERE request_model='m-mk' ORDER BY id DESC LIMIT 1")
 sco=$(q "SELECT cost FROM gateway_settlements WHERE request_model='m-mk' ORDER BY id DESC LIMIT 1")
 rs=$(q "SELECT reserved_amount FROM gateway_settlements WHERE request_model='m-mk' ORDER BY id DESC LIMIT 1")
-bd=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+bd=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$code" = "200" ] && [ "$sc" = "15000" ] && [ "$sco" = "7500" ] && [ "$bd" = "15000" ] && [ "$rs" = "$exp_res" ] \
   && pass "加价率 2.0：收入=${sc}（官方×2）、成本=${sco}（官方轨不变）、预留=${rs}、余额Δ=${bd}" \
   || fail "加价率未生效: code=$code charged=${sc}(期望15000) cost=${sco}(期望7500) 预留=${rs}(期望${exp_res}) balanceΔ=${bd}"
@@ -795,7 +815,7 @@ code2=$(curl -s --max-time 20 -o /tmp/s23-body.$$ -w "%{http_code}" -X POST "$U/
 b2=$(cat /tmp/s23-body.$$ 2>/dev/null); rm -f /tmp/s23-body.$$
 nf=$(echo "$b2" | grep -c "model_not_found")
 ns=$(q "SELECT COUNT(*) FROM gateway_settlements WHERE request_model='m-chatonly'")
-rb=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+rb=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$code" = "200" ] && [ "$ch" = "c-emb" ] && [ "$pt" = "7" ] && [ "${ct:-0}" = "0" ] && [ "$lg" = "7" ] \
   && [ "$code2" = "404" ] && [ "${nf:-0}" -ge 1 ] && [ "$ns" = "0" ] && [ "${rb:-0}" = "0" ] \
   && pass "能力路由：embeddings 落到 ${ch}（charged=${lg}/prompt=${pt}/completion=${ct}）、chat-only 模型 404 model_not_found 且零 settlement(${ns})/零预留(${rb})" \
@@ -1068,7 +1088,7 @@ VIP26=$(GID vip26)
 q "UPDATE gateway_tokens SET group_override='ghost26', group_assigned=1 WHERE key_hash='$TOKEN_HASH'" >/dev/null
 ca=$(relay26); sleep 1
 na=$(q "SELECT COUNT(*) FROM gateway_settlements")
-da=$(q "SELECT 100000000-balance FROM pay_consumption_accounts WHERE user_id=1")
+da=$(q "SELECT 100000000-balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$ca" = "500" ] && grep -q 'billing_group_config_broken' "$GB" && [ "$na" = "0" ] && [ "$da" = "0" ] \
   && pass "令牌覆盖指向不存在的组 → 500 billing_group_config_broken、零 settlement(${na})、未扣款(${da})" \
   || fail "缺目标组未拒绝: code=${ca}(期望500) body=$(head -c 160 "$GB") settlement=${na} balanceΔ=${da}"
@@ -1197,15 +1217,15 @@ echo "[S30] 充值入口：汇率没配就拒绝（在线充值未开通），�
 # BufferedHttpDispatcher 的兜底分支），真实原因异步落 infra_api_error_logs（infra 的
 # DbErrorLogWriter）—— 这里连它一起断言：光拒绝不够，运维得能查出是哪个环变量没配。
 nrc0=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
-ntx0=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
+ntx0=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
 # 余额用「请求前后不变」而不是绝对值：走到这里 S26(c)/S27 已经真扣过费（共 37500），
 # 写 100000000 等于把前面场景的花费误报成「充值入口漏了额度」。
-balBefore=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+balBefore=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 r1=$(curl -s --max-time 10 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"sandbox_alipay"}')
 nrc1=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
-ntx1=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
-bal0=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+ntx1=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
+bal0=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 # 没配汇率 = 在线充值未开通：503 + RECHARGE_UNAVAILABLE（控制台据此提示联系客户经理），不是 500
 [ "$r1" = "503" ] && grep -q 'RECHARGE_UNAVAILABLE' "$GB" && [ "$nrc1" = "$nrc0" ] && [ "$ntx1" = "$ntx0" ] && [ "$bal0" = "$balBefore" ] \
   && pass "汇率未配 → 503 RECHARGE_UNAVAILABLE、零意图单(${nrc1})、零发放(${ntx1})、余额未动(${balBefore}->${bal0})" \
@@ -1277,7 +1297,7 @@ else
 fi
 
 echo "[S32] 充值闭环：下单 → 回调 → 入账，并发/重投只入一次"
-# 模拟支付靠全局设置开（payment.mock.enabled）；payment V001 已种子 sandbox_alipay 渠道。
+# 测试环境已显式允许模拟支付，此处再开 payment.mock.enabled；payment V002 已种子 sandbox_alipay 渠道。
 # value_type 列不填：它只是后台渲染控件的冗余元数据（权威在代码里的 SettingDefinition），
 # currentValue() 只读 value。
 seed_reset
@@ -1303,18 +1323,18 @@ for i in 1 2 3 4 5; do
 done
 wait $CB; sleep 1
 ok32=$(grep -c '^200$' "$CODES"); rm -f "$CODES"
-bal32=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-ntx32=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID'")
+bal32=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+ntx32=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID'")
 ps32=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$RID")
-pos32=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID'")
+pos32=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID'")
 [ "$bal32" = "100100000" ] && [ "$ntx32" = "1" ] && [ "$ps32" = "1" ] && [ "$pos32" = "1" ] \
   && pass "5 路并发回调（${ok32}/5 返回200）只入账一次：余额 100000000→${bal32}(+100000)、台账 ${ntx32} 条、充值单与支付单均已支付" \
-  || fail "并发回调没幂等: 余额=${bal32}(期望100100000) 台账=${ntx32}(期望1) pay_status=${ps32}(期望1) pay_orders.status=${pos32}(期望1) 200数=${ok32}"
+  || fail "并发回调没幂等: 余额=${bal32}(期望100100000) 台账=${ntx32}(期望1) pay_status=${ps32}(期望1) finance_orders.status=${pos32}(期望1) 200数=${ok32}"
 # 串行重投：此时支付单已 SUCCESS，updateSuccess 在 publish 之前就早退了，根本不会二次发事件
 curl -s --max-time 15 -o /dev/null -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" -H "$CT" -d "{\"merchantOrderId\":\"$MOID\"}"
 sleep 1
-bal32b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-ntx32b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID'")
+bal32b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+ntx32b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID'")
 [ "$bal32b" = "$bal32" ] && [ "$ntx32b" = "1" ] \
   && pass "串行重投不再入账：余额仍 ${bal32b}、台账仍 ${ntx32b} 条" \
   || fail "重投又入账了: 余额 ${bal32}→${bal32b} 台账 ${ntx32}→${ntx32b}"
@@ -1322,12 +1342,12 @@ ntx32b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID'"
 # 后台「同步支付状态」：向支付平台查单，平台确认已付才入账；没有无凭证的「标记已支付」。
 # 已支付的单 → ALREADY_FINAL；新开一笔待支付单走沙箱 → 沙箱不支持查单 → UNSUPPORTED，订单与余额都不动；无凭据 → 401。
 # GJWT 由 S30 重启后重新登录取得。
-PO32=$(q "SELECT id FROM pay_orders WHERE merchant_order_id='$MOID'")
+PO32=$(q "SELECT id FROM finance_orders WHERE merchant_order_id='$MOID'")
 sy1=$(curl -s --max-time 15 -X POST "$U/admin/pay/order/sync/$PO32" -H "Authorization: Bearer $GJWT" -H "$CT" -d '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['status'])" 2>/dev/null)
 curl -s --max-time 15 -o "$GB" -X POST "$U/app/gateway/recharge" -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"sandbox_alipay"}'
-MOID2=$(jdata merchantOrderId); PO32B=$(q "SELECT id FROM pay_orders WHERE merchant_order_id='$MOID2'")
+MOID2=$(jdata merchantOrderId); PO32B=$(q "SELECT id FROM finance_orders WHERE merchant_order_id='$MOID2'")
 sy2=$(curl -s --max-time 15 -X POST "$U/admin/pay/order/sync/$PO32B" -H "Authorization: Bearer $GJWT" -H "$CT" -d '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['status'])" 2>/dev/null)
-st32b=$(q "SELECT status FROM pay_orders WHERE id=$PO32B"); bal32c=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+st32b=$(q "SELECT status FROM finance_orders WHERE id=$PO32B"); bal32c=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 sy3=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/admin/pay/order/sync/$PO32B" -H "$CT" -d '{}')
 [ "$sy1" = "ALREADY_FINAL" ] && [ "$sy2" = "UNSUPPORTED" ] && [ "$st32b" = "0" ] && [ "$bal32c" = "$bal32" ] && [ "$sy3" = "401" ] \
   && pass "同步支付状态：已支付单=${sy1}；沙箱待支付单=${sy2}（不支持查单，订单仍待支付、余额不动）；无凭据=${sy3}" \
@@ -1343,23 +1363,23 @@ RID2=$(jdata rechargeId); MOID2="gateway:quota:$RID2"
 q "UPDATE gateway_quota_recharges SET pay_status=3 WHERE id=$RID2" >/dev/null
 cb33=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" -H "$CT" -d "{\"merchantOrderId\":\"$MOID2\"}")
 sleep 1
-pos33=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID2'")
-ntx33=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID2'")
-bal33=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+pos33=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID2'")
+ntx33=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID2'")
+bal33=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$cb33" != "200" ] && [ "$pos33" = "0" ] && [ "$ntx33" = "0" ] && [ "$bal33" = "$bal32" ] \
   && pass "入账失败 → 整笔回滚：回调 HTTP=${cb33}、支付单仍待支付(status=${pos33})、台账 ${ntx33} 条、余额未动(${bal33})" \
-  || fail "入账失败没有整笔回滚: HTTP=${cb33} pay_orders.status=${pos33}(期望0) 台账=${ntx33}(期望0) 余额=${bal33}(期望${bal32})"
+  || fail "入账失败没有整笔回滚: HTTP=${cb33} finance_orders.status=${pos33}(期望0) 台账=${ntx33}(期望0) 余额=${bal33}(期望${bal32})"
 # 修好原因后重投即可到账：失败必须是**可恢复**的，而不是一次失败就把这笔钱永久卡住
 q "UPDATE gateway_quota_recharges SET pay_status=0 WHERE id=$RID2" >/dev/null
 cb33b=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" -H "$CT" -d "{\"merchantOrderId\":\"$MOID2\"}")
 sleep 1
-pos33b=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID2'")
-ntx33b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID2'")
-bal33b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+pos33b=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID2'")
+ntx33b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID2'")
+bal33b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 ps33b=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$RID2")
 [ "$cb33b" = "200" ] && [ "$pos33b" = "1" ] && [ "$ntx33b" = "1" ] && [ "$bal33b" = "100200000" ] && [ "$ps33b" = "1" ] \
   && pass "重投即恢复：支付单转已支付、台账 1 条、余额 ${bal33}→${bal33b}(+100000)" \
-  || fail "重投没恢复: HTTP=${cb33b} pay_orders.status=${pos33b}(期望1) 台账=${ntx33b}(期望1) 余额=${bal33b}(期望100200000) pay_status=${ps33b}(期望1)"
+  || fail "重投没恢复: HTTP=${cb33b} finance_orders.status=${pos33b}(期望1) 台账=${ntx33b}(期望1) 余额=${bal33b}(期望100200000) pay_status=${ps33b}(期望1)"
 
 echo "[S86] 充值金额边界、回调金额核对、退款扣回额度"
 # 三处钱的口子，各一条断言：
@@ -1379,17 +1399,17 @@ khi86=no; grep -q 'RECHARGE_PRICE_TOO_HIGH' "$GB" && khi86=yes
 c86=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":200,"channelCode":"sandbox_alipay"}')
 RID86=$(jdata rechargeId); MOID86="gateway:quota:$RID86"
-bal86a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal86a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 curl -s --max-time 15 -o /dev/null -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" -H "$CT" \
   -d "{\"merchantOrderId\":\"$MOID86\",\"amount\":\"1\"}"
 sleep 1
-pos86=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID86'")
-ntx86=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID86'")
+pos86=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID86'")
+ntx86=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID86'")
 curl -s --max-time 15 -o /dev/null -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" -H "$CT" \
   -d "{\"merchantOrderId\":\"$MOID86\",\"amount\":\"200\"}"
 sleep 1
-pos86b=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID86'")
-bal86b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+pos86b=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID86'")
+bal86b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$c86" = "200" ] && [ "$pos86" = "0" ] && [ "$ntx86" = "0" ] && [ "$pos86b" = "1" ] && [ "$bal86b" = "$((bal86a+200000))" ] \
   && pass "回调金额核对：实付 1 分 ≠ 订单 200 分 → 不入账；实付相符 → 入账 +200000" \
   || fail "回调金额核对: 下单=${c86} 不符后支付单=${pos86}(期望0) 台账=${ntx86}(期望0) 相符后=${pos86b}(期望1) 余额=${bal86a}→${bal86b}(期望+200000)"
@@ -1399,20 +1419,32 @@ rf86=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/admin/pay/re
   -H "Authorization: Bearer $GJWT" -H "$CT" \
   -d "{\"merchantOrderId\":\"$MOID86\",\"merchantRefundId\":\"s86-refund-$RID86\",\"refundAmount\":100}")
 sleep 1
-bal86c=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal86c=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 ps86=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$RID86")
-rtx86=$(q "SELECT type||':'||amount FROM pay_consumption_transactions WHERE ref='refund:$MOID86'")
-pos86c=$(q "SELECT status FROM pay_orders WHERE merchant_order_id='$MOID86'")
-[ "$rf86" = "200" ] && [ "$bal86c" = "$((bal86b-100000))" ] && [ "$ps86" = "3" ] && [ "$rtx86" = "refund:-100000" ] \
-  && pass "退款扣回额度：退一半(100/200 分) → 扣回 100000、台账 ${rtx86}、充值单转已退款" \
-  || fail "退款扣回: HTTP=${rf86} 余额=${bal86b}→${bal86c}(期望-100000) pay_status=${ps86}(期望3) 台账='${rtx86}'(期望refund:-100000) 支付单=${pos86c} body=$(head -c 200 "$GB")"
+rtx86=$(q "SELECT type||':'||amount FROM finance_consumption_transactions WHERE ref='refund:$MOID86'")
+pos86c=$(q "SELECT status FROM finance_orders WHERE merchant_order_id='$MOID86'")
+[ "$rf86" = "200" ] && [ "$bal86c" = "$((bal86b-100000))" ] && [ "$ps86" = "1" ] && [ "$pos86c" = "1" ] && [ "$rtx86" = "refund:-100000" ] \
+  && pass "部分退款扣回 100000，支付单与充值单尚未全退，台账 ${rtx86}" \
+  || fail "退款扣回: HTTP=${rf86} 余额=${bal86b}→${bal86c} 充值单=${ps86} 台账='${rtx86}' 支付单=${pos86c} body=$(head -c 200 "$GB")"
+# 同号重投、第二次退款及全退事件不得重复扣款。
+for suffix86 in "" "-rest" "-rest"; do
+  curl -fsS --max-time 15 -o "$GB" -X POST "$U/admin/pay/refund/create" \
+    -H "Authorization: Bearer $GJWT" -H "$CT" \
+    -d "{\"merchantOrderId\":\"$MOID86\",\"merchantRefundId\":\"s86-refund-$RID86$suffix86\",\"refundAmount\":100}" || fail "退款重投失败 $suffix86"
+done
+end86=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+state86=$(q "SELECT r.pay_status||':'||o.status FROM gateway_quota_recharges r JOIN finance_orders o ON r.pay_order_id=o.id WHERE r.id=$RID86")
+rows86=$(q "SELECT count(*)||':'||sum(amount) FROM finance_consumption_transactions WHERE type='refund' AND (ref='refund:$MOID86' OR ref LIKE 'refund:$MOID86:%')")
+[ "$end86" = "$bal86a" ] && [ "$state86" = "3:2" ] && [ "$rows86" = "2:-200000" ] \
+  && pass "两次退款及重投，累计扣回 200000，余额恢复，支付单与充值单均全退" \
+  || fail "分次退款不一致 余额=$end86 期望=$bal86a 状态=$state86 台账=$rows86"
 
 echo "[S34] 钱包充值不增网关额度（两个账本不共用余额）"
 # 同一笔支付不能既进钱包又进网关额度：那样一次付款发放两份价值。
 # 分流靠 merchant_order_id 前缀，两个监听者各认各的：网关那个对 `wallet:recharge:` 直接 return，
 # 钱包那个对 `gateway:quota:` 也一样 —— 任何一方误认都会在账面上多出一份钱。
 nrc34=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
-gbal34=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+gbal34=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 w1=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/pay/wallet-recharge/create" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"totalPrice":200,"payPrice":200,"bonusPrice":0}')
 WRID=$(python3 -c "import sys,json;print(json.load(sys.stdin).get('data',''))" < "$GB" 2>/dev/null)
@@ -1421,14 +1453,14 @@ w2=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/app/pay/wa
 w3=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/app/pay/channel-notify/sandbox_alipay/mock-success" \
   -H "$CT" -d "{\"merchantOrderId\":\"wallet:recharge:$WRID\"}")
 sleep 1
-wps=$(q "SELECT pay_status FROM pay_wallet_recharges WHERE id=${WRID:-0}")
-wbal=$(q "SELECT COALESCE(balance,-1) FROM pay_wallets WHERE user_id=1")
+wps=$(q "SELECT pay_status FROM finance_wallet_recharges WHERE id=${WRID:-0}")
+wbal=$(q "SELECT COALESCE(balance,-1) FROM finance_wallets WHERE user_id=1")
 nrc34b=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
-gbal34b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-ngtx=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='wallet:recharge:$WRID'")
+gbal34b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+ngtx=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='wallet:recharge:$WRID'")
 [ "$w1" = "200" ] && [ "$w2" = "200" ] && [ "$w3" = "200" ] && [ "$wps" = "1" ] && [ "$wbal" = "200" ] \
   && [ "$nrc34b" = "$nrc34" ] && [ "$gbal34b" = "$gbal34" ] && [ "$ngtx" = "0" ] \
-  && pass "钱包充值 200 只进钱包（pay_wallets.balance=${wbal}）：网关充值单 ${nrc34}→${nrc34b}、网关余额仍 ${gbal34b}、台账无以 wallet: 为 ref 的记录" \
+  && pass "钱包充值 200 只进钱包（finance_wallets.balance=${wbal}）：网关充值单 ${nrc34}→${nrc34b}、网关余额仍 ${gbal34b}、台账无以 wallet: 为 ref 的记录" \
   || fail "两个账本串了: 建单=${w1} 发起=${w2} 回调=${w3} 钱包pay_status=${wps}(期望1) 钱包余额=${wbal}(期望200) 网关充值单=${nrc34}->${nrc34b} 网关余额=${gbal34}->${gbal34b} wallet前缀台账=${ngtx}(期望0)"
 
 echo "[S35] Key 自选的分组不再对用户开放 → 403，且 5xx/4xx 的日志级别分得开"
@@ -1481,17 +1513,17 @@ c1=$(echo "$c36" | cut -d' ' -f1)
 # 只按字面量比对的话，运营发出去的码用户照着输入却兑不了，而后台看那张码明明还是未用。
 raw36=$(q "SELECT code FROM gateway_redemption_codes WHERE batch_id='$batch36' ORDER BY id LIMIT 1")
 c1bare=$(printf '%s' "$c1" | tr -d '-' | tr 'a-z' 'A-Z')
-bal36=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal36=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 red36() { curl -s --max-time 20 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/redeem" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d "$1"; }
 d1=$(red36 "{\"code\":\"$c1\"}"); sleep 1
-bal36a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-tx1=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw36'")
+bal36a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+tx1=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw36'")
 st1=$(q "SELECT status FROM gateway_redemption_codes WHERE code='$raw36'")
 uu1=$(q "SELECT COALESCE(used_user_id,0) FROM gateway_redemption_codes WHERE code='$raw36'")
 d2=$(red36 "{\"code\":\"$c1\"}"); sleep 1
-bal36b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-tx2=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw36'")
+bal36b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+tx2=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw36'")
 [ -n "$batch36" ] && [ "$c1bare" = "$raw36" ] && [ "$c1bare" != "$c1" ] \
   && [ "$d1" = "200" ] && [ "$bal36a" = "$((bal36+50000))" ] && [ "$tx1" = "1" ] && [ "$st1" = "1" ] && [ "$uu1" = "1" ] \
   && [ "$d2" = "409" ] && [ "$bal36b" = "$bal36a" ] && [ "$tx2" = "1" ] \
@@ -1508,7 +1540,7 @@ gen37=$(curl -s --max-time 20 -X POST "$U/admin/gateway/redemption/generate" \
   -H "Authorization: Bearer $GJWT" -H "$CT" -d '{"quotaMicro":30000,"count":1}')
 c37=$(printf '%s' "$gen37" | python3 -c "import sys,json;print(((json.load(sys.stdin).get('data') or {}).get('codes') or [''])[0])" 2>/dev/null)
 raw37=$(printf '%s' "$c37" | tr -d '-' | tr 'a-z' 'A-Z')
-bal37=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal37=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 RC=/tmp/s37-codes-$$; : > "$RC"; RB=""
 for i in 1 2 3 4 5; do
   curl -s --max-time 20 -o /dev/null -w "%{http_code}\n" -X POST "$U/app/gateway/redeem" \
@@ -1516,8 +1548,8 @@ for i in 1 2 3 4 5; do
 done
 wait $RB; sleep 1
 ok37=$(grep -c '^200$' "$RC"); rm -f "$RC"
-bal37a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-tx37=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw37'")
+bal37a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+tx37=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw37'")
 st37=$(q "SELECT status FROM gateway_redemption_codes WHERE code='$raw37'")
 [ "$ok37" = "1" ] && [ "$tx37" = "1" ] && [ "$bal37a" = "$((bal37+30000))" ] && [ "$st37" = "1" ] \
   && pass "5 路并发兑同一张码（${ok37}/5 返回200）只入账一次：余额 ${bal37}→${bal37a}(+30000)、台账 ${tx37} 条、码状态已用" \
@@ -1542,22 +1574,22 @@ adm38() { curl -s --max-time 20 -o "$GB" -w "%{http_code}" -X POST "$U/admin/gat
 # 出生即过期的码不允许造：它能创建成功就是一行永远兑不了的死数据，而运营看不出来
 exp38=$(curl -s --max-time 20 -o "$GB" -w "%{http_code}" -X POST "$U/admin/gateway/redemption/generate" \
   -H "Authorization: Bearer $GJWT" -H "$CT" -d '{"quotaMicro":20000,"count":1,"expiresAt":1000}')
-bal38=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal38=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 u1=$(red38 "{\"code\":\"$a1\"}"); sleep 1
-bal38a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal38a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 dis2=$(adm38 "disable/$id2")
 u2=$(red38 "{\"code\":\"$a2\"}"); sleep 1
 disUsed=$(adm38 "disable/$(q "SELECT id FROM gateway_redemption_codes WHERE code='$b1'")")
-bal38b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal38b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 # 台账按这三张码的 ref 精确点名（不是按面额筛）：断的是「本批三张码里，只有首发那张产生过钱」。
 # 这一条是 409 那几发的**钱侧**证据 —— 余额不变只说明当下没动，台账不多才说明拒得干净。
-tx38=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem' AND ref IN ('redeem:$b1','redeem:$b2','redeem:$b3')")
+tx38=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem' AND ref IN ('redeem:$b1','redeem:$b2','redeem:$b3')")
 # 过期只能靠 SQL 造：API 拒绝生成已过期的码（上面已断），而“时间流逝”无法等
 q "UPDATE gateway_redemption_codes SET expires_at=1000 WHERE code='$b3'" >/dev/null
 st38=$(curl -s --max-time 20 -X GET "$U/admin/gateway/redemption/stats/$batch38" -H "Authorization: Bearer $GJWT")
 expn=$(printf '%s' "$st38" | python3 -c "import sys,json;d=(json.load(sys.stdin).get('data') or {});print(f\"{d.get('total')}/{d.get('used')}/{d.get('disabled')}/{d.get('expired')}/{d.get('unused')}\")" 2>/dev/null)
 u3=$(red38 "{\"code\":\"$a3\"}"); sleep 1
-bal38c=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal38c=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 db38=$(adm38 "disable-batch" "{\"batchId\":\"$batch38\"}")
 dbn=$(grep -o '"disabled":[0-9]*' "$GB" | cut -d: -f2 | head -1)
 fin=$(q "SELECT string_agg(status::text,',' ORDER BY id) FROM gateway_redemption_codes WHERE batch_id='$batch38'")
@@ -1585,14 +1617,14 @@ gen39=$(curl -s --max-time 20 -X POST "$U/admin/gateway/redemption/generate" \
   -H "Authorization: Bearer $GJWT" -H "$CT" -d '{"quotaMicro":10000,"count":1,"note":"S39 内部备注"}')
 c39=$(printf '%s' "$gen39" | python3 -c "import sys,json;print(((json.load(sys.stdin).get('data') or {}).get('codes') or [''])[0])" 2>/dev/null)
 raw39=$(printf '%s' "$c39" | tr -d '-' | tr 'a-z' 'A-Z')
-n39a=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem'")
+n39a=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem'")
 inj39=$(curl -s --max-time 20 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/redeem" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d "{\"code\":\"$c39\",\"quotaMicro\":99999999}")
 sleep 1
-n39b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='redeem'")
+n39b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='redeem'")
 # 面额按**这张码的 ref** 取，不是全表 MAX：S36/S37/S38 各留了不同面额的台账，
 # MAX 会读到 S36 的 50000 —— 那等于拿别人的数在比，「注入的面额没生效」这条断言恒真。
-amt39=$(q "SELECT COALESCE(MAX(amount),0) FROM pay_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw39'")
+amt39=$(q "SELECT COALESCE(MAX(amount),0) FROM finance_consumption_transactions WHERE type='redeem' AND ref='redeem:$raw39'")
 # 运营备注不得进用户侧响应（note 里写着活动名/客户名，泄露给用户是信息外流）
 leak39=$(grep -c "S39 内部备注" "$GB")
 # 两种世界都得对：注入被拒（400）则台账不得多一条、且这张码名下零台账；
@@ -1614,8 +1646,8 @@ echo "[S40] 下单失败 → 意图单必须被关掉，且真实原因不被清
 # 用未知渠道触发：payment 的 submit 在 resolveRoute 失败时抛 BadRequestException(→400)，
 # 且抛在 PayOrderTable.insert 之前，所以支付单侧不留痕 —— 干净的「下单失败」。
 nrc40a=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
-npo40a=$(q "SELECT COUNT(*) FROM pay_orders")
-bal40=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+npo40a=$(q "SELECT COUNT(*) FROM finance_orders")
+bal40=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 bad40=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"no_such_channel_40"}')
 sleep 1
@@ -1623,9 +1655,9 @@ nrc40b=$(q "SELECT COUNT(*) FROM gateway_quota_recharges")
 rid40=$(q "SELECT COALESCE(MAX(id),0) FROM gateway_quota_recharges")
 ps40=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$rid40")
 poid40=$(q "SELECT COALESCE(pay_order_id,-1) FROM gateway_quota_recharges WHERE id=$rid40")
-npo40b=$(q "SELECT COUNT(*) FROM pay_orders")
-ntx40=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='gateway:quota:$rid40'")
-bal40b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+npo40b=$(q "SELECT COUNT(*) FROM finance_orders")
+ntx40=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='gateway:quota:$rid40'")
+bal40b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 # 全轮日志扫描：命名参数漏绑这类 bug 在编译期与启动期都不报错，只在执行到那一行时 500。
 # 这一条同时守住 close 与 S38 的 disable-batch（两者都犯过）。
 npe40=$(grep -c "NamedParameterValueNotSupplied" "$WORK/logs/all.log" 2>/dev/null)
@@ -1647,14 +1679,14 @@ echo "[S41] 台账时间戳：每一行钱都得知道自己是什么时候发�
 # 我挑的那条路径，扫全表才证明这条 SQL 本身。
 #
 # 非空前提只拿 recharge 与 redeem 两类，**不含 settlement**：S32 开头的 seed_reset 会 TRUNCATE
-# pay_consumption_transactions，而结算台账只由 S28 之前的中继场景产生 —— 到本场景时它们已被清掉。
+# finance_consumption_transactions，而结算台账只由 S28 之前的中继场景产生 —— 到本场景时它们已被清掉。
 # 写 nset>0 会因为 harness 的结构而假红，与本 bug 无关；哨兵 SQL 是同一条，证一类即证全部。
-ntx41=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
-nzero41=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE created_at IS NULL OR created_at <= 0")
-nrc41=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
-nred41=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'redeem:%'")
-min41=$(q "SELECT COALESCE(MIN(created_at),0) FROM pay_consumption_transactions")
-max41=$(q "SELECT COALESCE(MAX(created_at),0) FROM pay_consumption_transactions")
+ntx41=$(q "SELECT COUNT(*) FROM finance_consumption_transactions")
+nzero41=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE created_at IS NULL OR created_at <= 0")
+nrc41=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'gateway:quota:%'")
+nred41=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'redeem:%'")
+min41=$(q "SELECT COALESCE(MIN(created_at),0) FROM finance_consumption_transactions")
+max41=$(q "SELECT COALESCE(MAX(created_at),0) FROM finance_consumption_transactions")
 nowms41=$(python3 -c 'import time;print(int(time.time()*1000))')
 # 时间窗既要「不是 0」也要「单位对」：写成秒的话约 1.7e9，比 nowms 小三个数量级，会被下界抓住。
 # 上界留 10 分钟余量给本机与容器的时钟差；下界留 1 小时覆盖整轮 harness 的耗时。
@@ -1718,8 +1750,8 @@ sleep 1
 # 子查询包一层再 COALESCE：不包的话无命中行时 psql 返回**空串**而不是 0，下面的数值比较会炸。
 rid42=$(q "SELECT COALESCE((SELECT id FROM member_invite_records WHERE invitee_user_id=$b42),0)")
 inv42=$(q "SELECT COALESCE((SELECT inviter_user_id FROM member_invite_records WHERE id=$rid42),0)")
-nled42=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'invite:%'")
-nacc42=$(q "SELECT COUNT(*) FROM pay_consumption_accounts WHERE user_id IN ($a42,$b42)")
+nled42=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'invite:%'")
+nacc42=$(q "SELECT COUNT(*) FROM finance_consumption_accounts WHERE user_id IN ($a42,$b42)")
 skip42b=$(grep -c "invite reward skipped" "$WORK/logs/all.log" 2>/dev/null)
 # 恰好 +2：两个角色各被评估一次。断「>0」不够 —— 那只证明至少一个角色走到了，
 # 另一个角色的回调丢了（比如 grantRole 写成了 early return 整个事件）就看不出来。
@@ -1744,12 +1776,12 @@ sleep 1
 rid43=$(q "SELECT COALESCE((SELECT id FROM member_invite_records WHERE invitee_user_id=$b43),0)")
 # 一条 SQL 里把「角色 / 类型 / 面额 / 归属 / 时间戳」全钉住：少钉一项就等于允许一种错账。
 # created_at>0 与 S41 是同一件事 —— 发奖走的正是那条 ref 哨兵 SQL。
-ni43=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='invite:$rid43:inviter' AND type='invite' AND amount=50000 AND user_id=$a43 AND created_at>0")
-ne43=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='invite:$rid43:invitee' AND type='invite' AND amount=20000 AND user_id=$b43 AND created_at>0")
+ni43=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='invite:$rid43:inviter' AND type='invite' AND amount=50000 AND user_id=$a43 AND created_at>0")
+ne43=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='invite:$rid43:invitee' AND type='invite' AND amount=20000 AND user_id=$b43 AND created_at>0")
 # 总数必须是 2：只数「各自那一条」的话，同一角色被发两次是看不出来的。
-tot43=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'invite:%'")
-ba43=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE user_id=$a43),-1)")
-bb43=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE user_id=$b43),-1)")
+tot43=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'invite:%'")
+ba43=$(q "SELECT COALESCE((SELECT balance FROM finance_consumption_accounts WHERE user_id=$a43),-1)")
+bb43=$(q "SELECT COALESCE((SELECT balance FROM finance_consumption_accounts WHERE user_id=$b43),-1)")
 [ "$atok43" = "yes" ] && [ "$rid43" -gt 0 ] && [ "$ni43" = "1" ] && [ "$ne43" = "1" ] && [ "$tot43" = "2" ] \
   && [ "$ba43" = "50000" ] && [ "$bb43" = "20000" ] \
   && pass "配置后双角色各一条台账：记录 ${rid43} → inviter(${a43}) 50000 ×${ni43}、invitee(${b43}) 20000 ×${ne43}，invite:* 共 ${tot43} 条，余额 ${ba43}/${bb43}（两人都是从 0 起，所以余额就等于奖励额）" \
@@ -1758,7 +1790,17 @@ bb43=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE us
 echo "[S44] 重放同一条邀请记录：不产生第二条台账"
 # 幂等不能靠「没人会重放」——契约明说奖励失败不回滚、监听者可能再被触发，所以补发入口是必须有的，
 # 而补发入口存在就必然带来「补发会不会二次入账」这个问题。这里直接重放一次已经发成功的记录。
-skip44a=$(grep -c "quota debit idempotent skip" "$WORK/logs/all.log" 2>/dev/null)
+# V031 后支付模块使用 ON CONFLICT，直接记录写入尝试，避免依赖已移除的旧网关日志。
+psql -U "$PGUSER" -d "$DB" -Xq -v ON_ERROR_STOP=1 <<'SQL' || exit 1
+CREATE TABLE harness_invite_attempts(ref TEXT);
+CREATE FUNCTION harness_invite_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.ref LIKE 'invite:%' THEN INSERT INTO harness_invite_attempts VALUES(NEW.ref); END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER harness_invite_attempt BEFORE INSERT ON finance_consumption_transactions
+    FOR EACH ROW EXECUTE FUNCTION harness_invite_insert();
+SQL
 rr44=$(curl -s --max-time 10 -o "$GB" -w "%{http_code}" -X POST \
   "$U/admin/member/invite-code/retry-invite-reward/$rid43" -H "Authorization: Bearer $GJWT")
 # 记录不存在必须报错而不是 200：dispatchInviteReward 对缺失记录是 `?: return`（正常链路不该因为
@@ -1770,17 +1812,15 @@ rm -f /tmp/ng-ghost44-$$.json
 noauth44=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
   "$U/admin/member/invite-code/retry-invite-reward/$rid43")
 sleep 1
-tot44=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref LIKE 'invite:%'")
-ba44=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE user_id=$a43),-1)")
-bb44=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE user_id=$b43),-1)")
-skip44b=$(grep -c "quota debit idempotent skip" "$WORK/logs/all.log" 2>/dev/null)
-# 恰好 +2：两个 ref 各被唯一约束挡下一次。断「增加了」不够 —— 那兼容「重放其实什么都没干」；
-# 断「恰好 2」才证明重放真的走到了发钱那一步、并且是被幂等闸门拦下的。
-dskip44=$((skip44b - skip44a))
+tot44=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref LIKE 'invite:%'")
+ba44=$(q "SELECT COALESCE((SELECT balance FROM finance_consumption_accounts WHERE user_id=$a43),-1)")
+bb44=$(q "SELECT COALESCE((SELECT balance FROM finance_consumption_accounts WHERE user_id=$b43),-1)")
+dskip44=$(q "SELECT count(DISTINCT ref) FROM harness_invite_attempts WHERE ref IN ('invite:$rid43:inviter','invite:$rid43:invitee')")
+q "DROP TRIGGER harness_invite_attempt ON finance_consumption_transactions; DROP FUNCTION harness_invite_insert(); DROP TABLE harness_invite_attempts" >/dev/null
 [ "$rr44" = "200" ] && [ "$ghost44" = "404" ] && [ "$noauth44" = "401" ] \
   && [ "$tot44" = "2" ] && [ "$ba44" = "50000" ] && [ "$bb44" = "20000" ] && [ "$dskip44" = "2" ] \
-  && pass "重放幂等：retry-invite-reward(${rid43}) → ${rr44}，台账仍 ${tot44} 条、余额仍 ${ba44}/${bb44}，幂等跳过日志恰好 +${dskip44}（两个 ref 各挡一次，证明重放真走到了发钱那步）；不存在的记录 → ${ghost44}、无凭据 → ${noauth44}" \
-  || fail "重放不幂等或补偿端点不对: 重放=${rr44}(期望200) 不存在记录=${ghost44}(期望404 INVITE_RECORD_NOT_FOUND) 无凭据=${noauth44}(期望401) invite台账=${tot44}(期望2) 余额=${ba44}/${bb44}(期望50000/20000) 幂等跳过增量=${dskip44}(期望2) body=$(head -c 160 "$GB")"
+  && pass "重放幂等：retry-invite-reward(${rid43}) → ${rr44}，台账仍 ${tot44} 条、余额仍 ${ba44}/${bb44}，命中既有流水的 ref 数为 ${dskip44}（两个 ref 各挡一次，证明重放真走到了发钱那步）；不存在的记录 → ${ghost44}、无凭据 → ${noauth44}" \
+  || fail "重放不幂等或补偿端点不对: 重放=${rr44}(期望200) 不存在记录=${ghost44}(期望404 INVITE_RECORD_NOT_FOUND) 无凭据=${noauth44}(期望401) invite台账=${tot44}(期望2) 余额=${ba44}/${bb44}(期望50000/20000) 重放 ref 数=${dskip44}(期望2) body=$(head -c 160 "$GB")"
 
 echo "[S45] 额度配置非法：该角色不发奖但必须响，且不连累另一个角色"
 # `1e3` 是个很可能的笔误（想写 1000）。把它静默读成「不奖励」的后果是：运营以为活动已上线、
@@ -1802,10 +1842,10 @@ rid45=$(q "SELECT COALESCE((SELECT id FROM member_invite_records WHERE invitee_u
 # 而 pass 文案还写着「邀请人(a45)」。S42 已经断了这一条，S45 不断就等于把结论押在 helper 的
 # 实现细节上：哪天 /mine 改成能代查，这个场景会绿着失去意义。
 inv45=$(q "SELECT COALESCE((SELECT inviter_user_id FROM member_invite_records WHERE id=$rid45),0)")
-ni45=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='invite:$rid45:inviter'")
-ne45=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='invite:$rid45:invitee' AND type='invite' AND amount=20000 AND user_id=$b45 AND created_at>0")
-bb45=$(q "SELECT COALESCE((SELECT balance FROM pay_consumption_accounts WHERE user_id=$b45),-1)")
-nacc45=$(q "SELECT COUNT(*) FROM pay_consumption_accounts WHERE user_id=$a45")
+ni45=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='invite:$rid45:inviter'")
+ne45=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='invite:$rid45:invitee' AND type='invite' AND amount=20000 AND user_id=$b45 AND created_at>0")
+bb45=$(q "SELECT COALESCE((SELECT balance FROM finance_consumption_accounts WHERE user_id=$b45),-1)")
+nacc45=$(q "SELECT COUNT(*) FROM finance_consumption_accounts WHERE user_id=$a45")
 mis45b=$(grep -c "invite reward MISCONFIGURED role=inviter" "$WORK/logs/all.log" 2>/dev/null)
 dmis45=$((mis45b - mis45a))
 [ "$atok45" = "yes" ] && [ "$rid45" -gt 0 ] && [ "$inv45" = "$a45" ] && [ "$ni45" = "0" ] && [ "$nacc45" = "0" ] && [ "$dmis45" = "1" ] \
@@ -1865,8 +1905,8 @@ echo "[S47] 授权巡检：钱相关的管理端动作一律要权限，且拒�
 # 403 本身只说明「被拒了」，点名才说明是这一条 @Permission 在起作用 ——
 # 否则路由写错打到别处的 403 与权限生效长得一模一样。
 # 副作用不变量与状态码一起断言：“403 但已经写进去了”比 200 更糟。
-bal47a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nled47a=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
+bal47a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nled47a=$(q "SELECT COUNT(*) FROM finance_consumption_transactions")
 ngrp47a=$(q "SELECT COUNT(*) FROM gateway_groups")
 h1=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/admin/gateway/quota/grant" \
   -H "Authorization: Bearer $csjwt" -H "$CT" -d '{"userId":1,"amount":100000,"ref":"s47-probe"}')
@@ -1879,8 +1919,8 @@ h3=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/admin/gateway/
   -H "Authorization: Bearer $csjwt" -H "$CT" -d '{"code":"s47probe","name":"S47","ratio":"1.0"}')
 b3=$(head -c 200 "$GB" 2>/dev/null | tr -d '\n')
 sleep 1
-bal47b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nled47b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
+bal47b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nled47b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions")
 ngrp47b=$(q "SELECT COUNT(*) FROM gateway_groups")
 k1=no; grep -q '"message":"PERMISSION_DENIED"' <<< "$b1" && k1=yes
 k2=no; grep -q '"message":"PERMISSION_DENIED"' <<< "$b2" && k2=yes
@@ -2035,12 +2075,12 @@ done < "$P50"
   || fail "/page 泄露或脱敏过头: 行数=${nrows}(期望3) 泄露命中=${leak}(期望0) 无掩码行=${nostar}(期望0) 首尾对不上=${misplaced}(期望0)"
 # C：拿 /page 给的串真去兑 —— 必须兑不动、一分不入账。这一条才是脱敏的意义。
 rid1=$(head -1 "$P50" | cut -d' ' -f1); rcode1=$(head -1 "$P50" | cut -d' ' -f2-)
-bal50=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal50=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 d50=$(curl -s --max-time 20 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/redeem" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d "{\"code\":\"$rcode1\"}"); sleep 1
-bal50a=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal50a=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 m50=$(python3 -c "import json;print(json.load(open('$GB')).get('message') or '')" 2>/dev/null)
-ntx50=$(q "SELECT COUNT(*) FROM pay_consumption_transactions t JOIN gateway_redemption_codes r ON t.ref='redeem:'||r.code WHERE r.batch_id='$batch50'")
+ntx50=$(q "SELECT COUNT(*) FROM finance_consumption_transactions t JOIN gateway_redemption_codes r ON t.ref='redeem:'||r.code WHERE r.batch_id='$batch50'")
 # /disable/{id} 与 /page 共用同一个 toVO，但「共用」是会被改散的，所以单独验一次。
 dis50=$(curl -s --max-time 20 -X POST "$U/admin/gateway/redemption/disable/$rid1" -H "Authorization: Bearer $GJWT")
 dcode50=$(printf '%s' "$dis50" | python3 -c "import sys,json;print((json.load(sys.stdin).get('data') or {}).get('code',''))" 2>/dev/null)
@@ -2070,7 +2110,7 @@ csjwt51=$(curl -s --max-time 30 -X POST "$U/admin/system/auth/login" -H "$CT" \
   -d '{"username":"cs_s51","password":"admin123"}' \
   | python3 -c "import sys,json;print(json.load(sys.stdin).get('data',{}).get('accessToken',''))" 2>/dev/null)
 csrole51=$(q "SELECT COUNT(*) FROM system_user_roles WHERE user_id=951")
-# 环境自建，且**不跑 seed_reset**：它会 TRUNCATE pay_consumption_transactions，而台账正是本场景
+# 环境自建，且**不跑 seed_reset**：它会 TRUNCATE finance_consumption_transactions，而台账正是本场景
 # 的断言对象。渠道/定价/上游都用 S51 独占的名字与端口，不碰 S48 留下的那套。
 fake ok 9951; sleep 1
 q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES ('c51','openai_compatible','http://127.0.0.1:9951','default','m-rv51',1,1,1,30000,90000,'1.0',0,0,0);
@@ -2097,13 +2137,13 @@ rtype51() { python3 -c "import json;d=json.load(open('$GB'));e=d.get('error') or
 rpre51=$(relay51); sleep 1
 
 # ── 块 A：撤回真扣钱、台账 type='revoke'、balance_after 对得上、reserved_balance 不被碰 ──
-bala51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-resa51=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+bala51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+resa51=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 hA51=$(rv51 "$GJWT" '{"userId":1,"amount":30000,"ref":"revoke:s51-a"}'); sleep 1
-balA51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-resA51=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
-rowA51=$(q "SELECT amount||'|'||balance_after FROM pay_consumption_transactions WHERE ref='revoke:s51-a' AND type='revoke'")
-nA51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='revoke:s51-a'")
+balA51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+resA51=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
+rowA51=$(q "SELECT amount||'|'||balance_after FROM finance_consumption_transactions WHERE ref='revoke:s51-a' AND type='revoke'")
+nA51=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='revoke:s51-a'")
 # voA51 取的是 revokedAmount，期望值 **30000 而不是 -30000**：撤回量恒正，而台账的 amount 是
 # 「余额变动了多少」（带符号，撤回为负，就是上面 rowA51 期望里的 -30000）。
 # 第一版断言把两者当成同一个东西，于是其余五项真实数字全对、只有这一项不符而翻红。
@@ -2119,8 +2159,8 @@ voA51=$(python3 -c "import json;d=json.load(open('$GB')).get('data') or {};print
 # ref 是撤回唯一的幂等键，所以它必填（块 E 断言）。运营在后台双击一次就是双扣的话，
 # 台账上看不出这是两次还是一次 —— 与 S36 的重兑、S8 的重复 ref 同一套路数。
 hB51=$(rv51 "$GJWT" '{"userId":1,"amount":30000,"ref":"revoke:s51-a"}'); sleep 1
-balB51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nB51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='revoke:s51-a'")
+balB51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nB51=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='revoke:s51-a'")
 [ "$hB51" = "200" ] && [ "$balB51" = "$balA51" ] && [ "$nB51" = "1" ] \
   && pass "同 ref 重放幂等：HTTP=${hB51}（幂等跳过不报错）、余额仍 ${balB51}、台账仍 ${nB51} 行" \
   || fail "撤回不幂等: HTTP=${hB51}(期望200) 余额=${balA51}->${balB51}(期望不变) 台账=${nB51}(期望1)"
@@ -2129,14 +2169,14 @@ nB51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='revoke:s5
 # 负数 amount 不是输入卫生问题：revoke(-50000) 就是一次发放，持有 gateway:quota:revoke 的人
 # 借此绕过 gateway:quota:grant，两个权限的分离形同虚设。所以拒绝理由必须**点名 grant**，
 # 与 S47 要求点名权限串同理 —— 只断 400 的话，任何一处校验失败都长得一样。
-balD51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nledD51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
+balD51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nledD51=$(q "SELECT COUNT(*) FROM finance_consumption_transactions")
 hD51=$(rv51 "$GJWT" '{"userId":1,"amount":-50000,"ref":"revoke:s51-d"}'); mD51=$(msg51)
 hE51=$(rv51 "$GJWT" '{"userId":1,"amount":1000,"ref":""}'); mE51=$(msg51)
 hE251=$(rv51 "$GJWT" '{"userId":1,"amount":0,"ref":"revoke:s51-e2"}'); mE251=$(msg51)
 sleep 1
-balD51b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nledD51b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
+balD51b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nledD51b=$(q "SELECT COUNT(*) FROM finance_consumption_transactions")
 [ "$mD51" = "QUOTA_REVOKE_AMOUNT_INVALID" ] && okD51=1 || okD51=0
 [ "$hD51" = "400" ] && [ "$okD51" = "1" ] && [ "$hE51" = "400" ] && [ "$hE251" = "400" ] \
   && [ "$balD51b" = "$balD51" ] && [ "$nledD51b" = "$nledD51" ] \
@@ -2144,10 +2184,10 @@ nledD51b=$(q "SELECT COUNT(*) FROM pay_consumption_transactions")
   || fail "非法入参没挡住: 负数=${hD51}(期望400) 点名grant=${okD51}(期望1，message='${mD51}') 空ref=${hE51}(期望400，'${mE51}') 零amount=${hE251}(期望400，'${mE251}') 余额=${balD51}->${balD51b}(期望不变) 台账=${nledD51}->${nledD51b}(期望不变)"
 
 # ── 块 F：零角色主体必须 403 且点名权限，admin 对照 200 ──
-balF51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+balF51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 hF51=$(rv51 "$csjwt51" '{"userId":1,"amount":1000,"ref":"revoke:s51-f"}'); mF51=$(msg51); sleep 1
-balF51b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-nF51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='revoke:s51-f'")
+balF51b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+nF51=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='revoke:s51-f'")
 [ "$mF51" = "PERMISSION_DENIED" ] && okF51=1 || okF51=0
 [ -n "$csjwt51" ] && [ "$csrole51" = "0" ] && [ "$hF51" = "403" ] && [ "$okF51" = "1" ] \
   && [ "$balF51b" = "$balF51" ] && [ "$nF51" = "0" ] && [ "$hA51" = "200" ] \
@@ -2155,11 +2195,11 @@ nF51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='revoke:s5
   || fail "撤回的授权边界不对: cs登录=$([ -n "$csjwt51" ] && echo yes || echo no)(期望yes) 角色数=${csrole51}(期望0) HTTP=${hF51}(期望403) 点名权限=${okF51}(期望1，message='${mF51}') 余额=${balF51}->${balF51b}(期望不变) 台账=${nF51}(期望0) admin对照=${hA51}(期望200)"
 
 # ── 块 C：撤到转负也必须成功（这是与 consume 的分界线）──
-balC51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+balC51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 over51=$((balC51 + 50000))
 hC51=$(rv51 "$GJWT" "{\"userId\":1,\"amount\":${over51},\"ref\":\"revoke:s51-c\"}"); sleep 1
-balC51b=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-availC51=$(q "SELECT balance - reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
+balC51b=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+availC51=$(q "SELECT balance - reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
 voC51=$(python3 -c "import json;d=json.load(open('$GB')).get('data') or {};print(d.get('balance'),d.get('available'))" 2>/dev/null)
 [ "$hC51" = "200" ] && [ "$balC51b" = "-50000" ] && [ "$availC51" = "-50000" ] && [ "$voC51" = "-50000 -50000" ] \
   && pass "撤到转负成功（不是「余额不足被拒」）：余额 ${balC51} 撤 ${over51} → ${balC51b}、可用余额 ${availC51}、响应 balance/available 与库一致" \
@@ -2174,14 +2214,14 @@ voC51=$(python3 -c "import json;d=json.load(open('$GB')).get('data') or {};print
 hG51=$(relay51); sleep 1
 mG51=$(rmsg51)
 tG51=$(rtype51)
-resG51=$(q "SELECT reserved_balance FROM pay_consumption_accounts WHERE user_id=1")
-balG51=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+resG51=$(q "SELECT reserved_balance FROM finance_consumption_accounts WHERE user_id=1")
+balG51=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 nlogG51=$(q "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-rv51'")
-ntxG51=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE type='consume' AND created_at > 0")
+ntxG51=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE type='consume' AND created_at > 0")
 # type 精确断言 insufficient_quota，message 还须含 balance：RelayEngine 里 402（账户余额不足）与
 # 429（token 预算耗尽）共用同一个 error.type，只断 type 分不清这一发到底是被「撤回扣掉的账户
 # 余额」挡的、还是被某个 token 的预算挡的。而本场景要证的因果恰恰是前者 —— 撤回动的是
-# pay_consumption_accounts.balance，与 token 预算无关。message 含 balance 才把这条因果钉死。
+# finance_consumption_accounts.balance，与 token 预算无关。message 含 balance 才把这条因果钉死。
 case "$mG51" in *balance*) okG51=1;; *) okG51=0;; esac
 [ "$rpre51" = "200" ] && [ "$hG51" = "402" ] && [ "$tG51" = "insufficient_quota" ] && [ "$okG51" = "1" ] \
   && [ "$resG51" = "0" ] && [ "$balG51" = "$balC51b" ] \
@@ -2278,7 +2318,7 @@ jf53() { python3 -c "import json;v=(json.load(open('$GB')).get('data') or {}).ge
 jmsg53() { python3 -c "import json;print(json.load(open('$GB')).get('message') or '')" 2>/dev/null; }
 
 # ── 块 A：刚下的单 —— 待支付、额度已算定、paidAt 还是空 ──
-bal53=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal53=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 rc53=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"sandbox_alipay"}')
 RID53=$(jf53 rechargeId); MOID53=$(jf53 merchantOrderId); AMT53=$(jf53 amountMicro)
@@ -2297,8 +2337,8 @@ cb53=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST \
 sleep 1
 hB53=$(st53 "$RID53" "$UJWT")
 psB53=$(jf53 payStatus); paB53=$(jf53 paidAt); moB53=$(jf53 merchantOrderId)
-balB53=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
-ntx53=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='$MOID53' AND type='recharge'")
+balB53=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
+ntx53=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='$MOID53' AND type='recharge'")
 # paidAt 必须是正数时间戳：null/空/0 都算没写。-gt 对非数字会报错，所以先用 case 拦住。
 okpa53=0; case "$paB53" in ''|null) ;; *) [ "$paB53" -gt 0 ] 2>/dev/null && okpa53=1;; esac
 [ "$cb53" = "200" ] && [ "$hB53" = "200" ] && [ "$psB53" = "1" ] && [ "$okpa53" = "1" ] \
@@ -2320,7 +2360,7 @@ hD53=$(st53 999999999 "$UJWT"); mD53=$(jmsg53)
   || fail "块D 两种 404 可区分: 不存在id=${hD53}(期望404) message='${mD53}' vs 跨用户 message='${mC53}'（两者必须非空且相等，空串相等是提取链断了的假绿）"
 
 # ── 块 E：下单失败被 close() 关掉的单仍可读，且回读成「已关闭」 ──
-bal53e=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+bal53e=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 bad53=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"no_such_channel_53"}')
 sleep 1
@@ -2331,8 +2371,8 @@ rid53e=$(q "SELECT COALESCE(MAX(id),0) FROM gateway_quota_recharges")
 psE53db=$(q "SELECT pay_status FROM gateway_quota_recharges WHERE id=$rid53e")
 hE53=$(st53 "$rid53e" "$UJWT")
 psE53=$(jf53 payStatus); paE53=$(jf53 paidAt)
-ntx53e=$(q "SELECT COUNT(*) FROM pay_consumption_transactions WHERE ref='gateway:quota:$rid53e'")
-bal53f=$(q "SELECT balance FROM pay_consumption_accounts WHERE user_id=1")
+ntx53e=$(q "SELECT COUNT(*) FROM finance_consumption_transactions WHERE ref='gateway:quota:$rid53e'")
+bal53f=$(q "SELECT balance FROM finance_consumption_accounts WHERE user_id=1")
 [ "$bad53" = "400" ] && [ "$rid53e" != "$RID53" ] && [ "$psE53db" = "2" ] && [ "$hE53" = "200" ] \
   && [ "$psE53" = "2" ] && [ "$paE53" = "null" ] && [ "$ntx53e" = "0" ] && [ "$bal53f" = "$bal53e" ] \
   && pass "块E 已关闭的单可读：未知渠道 → 下单 ${bad53}、意图单 ${rid53e} 被 close() 置 pay_status=${psE53db}；回读 ${hE53} payStatus=${psE53} paidAt=${paE53}、台账 ${ntx53e} 条、余额未动(${bal53f})" \
@@ -2496,7 +2536,7 @@ atD55=$(q "SELECT COALESCE(group_code,'<null>')||'/'||COALESCE(group_source,'<nu
 # ════════════════════════════════════════════════════════════════════
 # S56 支付回调地址：发出去的 notify_url 必须是一条**活路由**
 #
-# 修的是「装配层从不 bind PayPlatformRegistry」：PaymentRuntimeBootstrap 用 getOrNull 取不到就静默
+# 修的是「装配层从不 bind PayPlatformRegistry」：FinanceRuntimeBootstrap 用 getOrNull 取不到就静默
 # 回落到 default(http)，两个回调地址 hook 全是空串，于是下单时既不发 notify_url 也不发 return_url。
 # 账面上一切正常 —— 下单 200、钱也能到账（定时任务 pay-order-reconcile 十来分钟一轮查单兜底），所以这条缺陷
 # 在本机永远测不出来：本机没有公网地址，回调本来就打不进来。也正因如此，本场景不试图证明「渠道能
@@ -2537,10 +2577,10 @@ print(next((urllib.parse.unquote(x[len(k):]) for x in q.split("&") if x.startswi
 lg56() { grep "payment.callback-url" "$WORK/logs/all.log" 2>/dev/null | grep "$1" | tail -1; }
 # 级别取字段而不是 grep 整行（同 S33 的 loglvl）：整行 grep 的话，消息里出现「INFO」也会算命中。
 lvl56() { printf '%s' "$1" | grep -oE " (ERROR|WARN|INFO) " | head -1 | tr -d ' '; }
-# 密钥取自 module-payment 的测试 fixture，不在 harness 里抄第二份：抄一份的话日后 fixture 换密钥，
+# 密钥取自 module-finance 的测试 fixture，不在 harness 里抄第二份：抄一份的话日后 fixture 换密钥，
 # 这里会静默过期，表现同样是下单 500「签名失败」，但原因在 harness 自己。那份 fixture 由 13 条单测
 # 盯着，不会悄悄消失；真取不到就整段跳过并喊一声 —— 静默跳过等于这五块覆盖不存在。
-KEYS56="$ROOT/../Neton/neton-application-module-payment/src/commonTest/kotlin/channel/AlipayTestKeys.kt"
+KEYS56="$ROOT/../Neton/neton-application-module-finance/src/commonTest/kotlin/channel/AlipayTestKeys.kt"
 rk56() { python3 -c '
 import sys
 Q = chr(34)
@@ -2569,8 +2609,8 @@ stop_app; boot_app NETONAPI_QUOTA_PER_PRICE_UNIT=1000 NETONAPI_PAY_NOTIFY_BASE="
 q "INSERT INTO system_settings (category,setting_key,value,name,created_at,updated_at)
      VALUES ('payment','payment.mock.enabled','false','模拟支付模式',0,0)
      ON CONFLICT (setting_key) DO UPDATE SET value='false';
-   DELETE FROM pay_channels WHERE code='alipay56';
-   INSERT INTO pay_channels (code,platform_code,method,platform_channel_id,display_mode,config,status,remark)
+   DELETE FROM finance_channels WHERE code='alipay56';
+   INSERT INTO finance_channels (code,platform_code,method,platform_channel_id,display_mode,config,status,remark)
      VALUES ('alipay56','alipay','ALIPAY','WAP','REDIRECT_URL','$CFG56',1,'S56 回调地址');" >/dev/null
 rc56=$(curl -s --max-time 15 -o "$GB" -w "%{http_code}" -X POST "$U/app/gateway/recharge" \
   -H "Authorization: Bearer $UJWT" -H "$CT" -d '{"price":100,"channelCode":"alipay56"}')
@@ -2691,7 +2731,7 @@ fi
 # 还原：本场景是最后一段，但库要等到 cleanup 才 drop，而「悄悄关着的模拟支付」会让任何后来追加的
 # 沙箱场景一律拿到「不可用的支付通道」—— 那条错误信息与「渠道被关了」完全一样，排查会走错方向。
 q "UPDATE system_settings SET value='true' WHERE setting_key='payment.mock.enabled';
-   DELETE FROM pay_channels WHERE code='alipay56';" >/dev/null
+   DELETE FROM finance_channels WHERE code='alipay56';" >/dev/null
 fi
 
 # ══ S57 健康端点：匿名可读，DB 可达即 200（容器 HEALTHCHECK / compose depends_on / 反代健康检查都靠它）══
@@ -2839,6 +2879,10 @@ iml=$(wait_rows "SELECT charged||'/'||prompt_tokens||'/'||status FROM gateway_us
 imn=$(curl -s --max-time 15 -o /tmp/netonapi-img2.json -w "%{http_code}" -X POST "$U/v1/images/generations" -H "$AUTH" -H "$CT" -d '{"model":"m-img2","prompt":"a cat"}')
 [ "$imn" = "404" ] && grep -q 'model_not_found' /tmp/netonapi-img2.json && pass "没声明 images 能力的渠道不参与 → 404 model_not_found" || fail "能力缺失: HTTP=$imn body=$(cat /tmp/netonapi-img2.json)"
 
+source "$HERE/media-regression.sh"
+source "$HERE/provider-regression.sh"
+source "$HERE/wan-regression.sh"
+
 # ══ S67 公开接入信息：匿名可读，端点清单齐全 ══
 echo "[S67] /app/gateway/public-info"
 pic=$(curl -s --max-time 5 -o /tmp/netonapi-pi.json -w "%{http_code}" "$U/app/gateway/public-info"); pib=$(cat /tmp/netonapi-pi.json)
@@ -2983,7 +3027,9 @@ seed_reset; fake tools 9935; sleep 1
 q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES ('c-cc','openai_compatible','http://127.0.0.1:9935','default','m-cc',1,1,1,30000,90000,'1.0',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-cc'),'k',1,0,0,0,0);
    INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_price,cache_write_price,default_max_output_tokens,source,deleted,created_at,updated_at) VALUES ('m-cc','2.5','10','0.25','0',8192,'manual',0,0,0);" >/dev/null
-ccout=$(cd /tmp && ANTHROPIC_BASE_URL="$U" ANTHROPIC_API_KEY="$TOKEN_PLAINTEXT" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 timeout 120 claude -p "read a.txt" --model m-cc --max-turns 3 --output-format json < /dev/null 2>/dev/null)
+mkdir -p "$WORK/claude-home" "$WORK/claude-fixture"
+printf 'mock\n' > "$WORK/claude-fixture/a.txt"
+ccout=$(cd "$WORK/claude-fixture" && env -i PATH="$PATH" HOME="$WORK/claude-home" CLAUDE_CONFIG_DIR="$WORK/claude-home" ANTHROPIC_BASE_URL="$U" ANTHROPIC_API_KEY="$TOKEN_PLAINTEXT" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 timeout 120 claude -p "read a.txt" --model m-cc --max-turns 3 --output-format json < /dev/null 2>"$LOGS/s73.stderr")
 ccv=$(echo "$ccout" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('num_turns'),d.get('stop_reason'),d.get('is_error'),d.get('result'))" 2>/dev/null)
 [ "$ccv" = "2 end_turn False done" ] && pass "Claude Code 两轮（tool_use → tool_result → 文本）经网关跑通" || fail "Claude Code: '$ccv' $(echo "$ccout" | head -c 300)"
 ccn=$(wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-cc' AND status='ok'" 2)
@@ -3219,8 +3265,12 @@ q "INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_p
    INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES
      ('c-loss','openai_compatible','http://127.0.0.1:9996','default','m-loss',1,1,1,30000,90000,'2.0',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-loss'),'k',1,0,0,0,0);" >/dev/null
-curl -s --max-time 15 -o /dev/null -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-loss","messages":[]}'
-wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-loss'" 1 30 >/dev/null
+loss90=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-loss","messages":[]}')
+[ "$loss90" = 503 ] && [ "$(q "SELECT status FROM gateway_settlements")" = RELEASED ] && [ "$(q "SELECT count(*) FROM gateway_usage_logs")" = 0 ] \
+  && pass "采购价上涨导致亏损时阻断并释放预留" || fail "亏损请求未阻断或预留未释放 HTTP=$loss90"
+# 回放旧版历史亏损，保留看板聚合测试。
+q "INSERT INTO gateway_usage_logs(user_id,token_id,channel_id,group_code,request_model,upstream_model,charged,cost,created_at)
+   SELECT 1,(SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'),id,'default','m-loss','m-loss',15000,30000,(extract(epoch from now())*1000)::bigint FROM gateway_channels WHERE name='c-loss';" >/dev/null
 ov90=$(curl -s --max-time 15 "$U/admin/gateway/info/overview?days=1" -H "Authorization: Bearer $GJWT" | python3 -c "
 import sys,json
 d=json.load(sys.stdin).get('data') or {}
@@ -3228,7 +3278,7 @@ g={x['groupCode']:x for x in d.get('groups',[])}.get('default',{})
 c={x['name']:x for x in d.get('channels',[])}.get('c-loss',{})
 print(d.get('lossRequests'), d.get('lossAmount',0)>0, g.get('charged',0)>0, c.get('charged',0)>0 and c.get('cost',0)>c.get('charged',0))" 2>/dev/null)
 [ "$ov90" = "1 True True True" ] \
-  && pass "概览：折扣 2.0 的渠道让 1 笔请求亏本，亏损金额、分组收入、渠道收入与成本都看得到" || fail "利润看板: '$ov90'（期望 '1 True True True'）"
+  && pass "概览：历史渠道出现 1 笔亏损，亏损金额、分组收入、渠道收入与成本都看得到" || fail "利润看板: '$ov90'（期望 '1 True True True'）"
 TID90=$(q "SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
 q "DELETE FROM gateway_groups WHERE code='vip90'; INSERT INTO gateway_groups (code,name,ratio,description,deleted,created_at,updated_at) VALUES ('vip90','VIP 90','0.9',NULL,0,0,0);" >/dev/null
 g1=$(curl -s --max-time 10 -o /tmp/ng-s90.json -w "%{http_code}" -X PUT "$U/admin/gateway/token/update-group?id=$TID90&groupCode=ghost90" -H "Authorization: Bearer $GJWT")
@@ -3279,6 +3329,8 @@ q "INSERT INTO gateway_model_prices (model,input_price,output_price,cache_read_p
    INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weight,status,ttfb_timeout_ms,idle_timeout_ms,cost_discount,deleted,created_at,updated_at) VALUES
      ('c-cc','openai_compatible','http://127.0.0.1:9996','default','m-cc',1,1,1,30000,90000,'2.0',0,0,0);
    INSERT INTO gateway_channel_keys (channel_id,api_key,status,fail_count,deleted,created_at,updated_at) VALUES ((SELECT id FROM gateway_channels WHERE name='c-cc'),'k',1,0,0,0,0);" >/dev/null
+# 维持官方价 × 2 的采购成本，同时保证新路由的实际售价可覆盖成本。
+q "UPDATE gateway_model_prices SET sale_override='{\"markup\":\"2.1\"}' WHERE model='m-cc'" >/dev/null
 CC92=$(q "SELECT id FROM gateway_channels WHERE name='c-cc'")
 cc92() { curl -s --max-time 15 -o /dev/null -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-cc","messages":[]}'
   wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-cc'" "$1" 30 >/dev/null
@@ -3541,7 +3593,7 @@ q "DELETE FROM system_settings WHERE setting_key IN ('system.site.name','system.
 
 # ══ S81 支付渠道后台：充值链路的配置前提（页面此前建不出渠道，且侧栏里没有入口）══
 echo "[S81] 支付渠道后台"
-# 建渠道用的是前端表单现在的字段形状；此前表单第一项是必填的「应用 ID」，而 pay_channels 没有那一列
+# 建渠道用的是前端表单现在的字段形状；此前表单第一项是必填的「应用 ID」，而 finance_channels 没有那一列
 pc=$(curl -s --max-time 10 -o /tmp/netonapi-pc.json -w "%{http_code}" -X POST "$U/admin/pay/channel/create" -H "Authorization: Bearer $GJWT" -H "$CT" \
   -d '{"code":"s81_alipay","platformCode":"alipay","method":"alipay","displayMode":"REDIRECT_URL","config":"{}","feeRate":6,"status":1}')
 pcid=$(python3 -c "import json;print(json.load(open('/tmp/netonapi-pc.json')).get('data',''))" 2>/dev/null)
@@ -3556,7 +3608,7 @@ dup=$(curl -s --max-time 10 -o /tmp/netonapi-dup.json -w "%{http_code}" -X POST 
 grep -q '"message":"PAY_CHANNEL_CODE_EXISTS"' /tmp/netonapi-dup.json && [ "$dup" = "409" ] \
   && pass "重复编码给的是机器码 PAY_CHANNEL_CODE_EXISTS 而不是 500（HTTP=${dup}）" || fail "重复编码: HTTP=$dup body=$(head -c 200 /tmp/netonapi-dup.json)"
 # 侧栏里要有入口，且用户端能看到这条渠道
-pcmenu=$(q "SELECT COUNT(*) FROM system_menus WHERE component='pay/channel/index' AND status=1 AND parent_id=(SELECT id FROM system_menus WHERE name='支付中心' AND type=1 AND parent_id=0)")
+pcmenu=$(q "SELECT COUNT(*) FROM system_menus WHERE component='pay/channel/index' AND status=1 AND parent_id=(SELECT id FROM system_menus WHERE name='财务中心' AND type=1 AND parent_id=0)")
 # 收银台只列此刻真能下单的通道：模拟支付关着时只有真实通道，开着时只有沙箱通道（与下单同一互斥）
 setsite payment.mock.enabled false >/dev/null
 applist=$(curl -s --max-time 10 "$U/app/pay/channel/list" -H "Authorization: Bearer $UJWT")
@@ -3567,14 +3619,14 @@ pcon=$(grep -c "s81_alipay" <<< "$applist"); sbon=$(grep -c "sandbox_" <<< "$app
 [ "$sboff" = "0" ] && [ "$pcon" = "0" ] && [ "$sbon" = "1" ] \
   && pass "收银台通道随模拟开关互斥：关 → 只有真实通道、不列沙箱；开 → 只有沙箱通道" \
   || fail "收银台互斥: 关时沙箱=${sboff}(期望0) 开时真实=${pcon}(期望0) 开时沙箱=${sbon}(期望1) ${applist:0:200}"
-[ "$pcmenu" = "1" ] && [ "$pcapp" = "1" ] && pass "支付中心下有「支付渠道」入口，且用户端选渠道时看得到它" \
+[ "$pcmenu" = "1" ] && [ "$pcapp" = "1" ] && pass "财务中心下有「支付渠道」入口，且用户端选渠道时看得到它" \
   || fail "入口或用户端可见性: 菜单=$pcmenu 用户端命中=$pcapp"
 
 # 编辑渠道（停用 / 改配置）是对接正式通道的日常操作：整行写回不能丢 created_at（曾每次编辑都 500）
-pcc0=$(q "SELECT created_at FROM pay_channels WHERE id=${pcid:-0}")
+pcc0=$(q "SELECT created_at FROM finance_channels WHERE id=${pcid:-0}")
 pu=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X PUT "$U/admin/pay/channel/update" -H "Authorization: Bearer $GJWT" -H "$CT" \
   -d "{\"id\":${pcid:-0},\"code\":\"s81_alipay\",\"platformCode\":\"alipay\",\"method\":\"alipay\",\"displayMode\":\"REDIRECT_URL\",\"config\":\"{}\",\"feeRate\":6,\"status\":0}")
-pcs=$(q "SELECT status || ':' || created_at FROM pay_channels WHERE id=${pcid:-0}")
+pcs=$(q "SELECT status || ':' || created_at FROM finance_channels WHERE id=${pcid:-0}")
 [ "$pu" = "200" ] && [ "$pcs" = "0:${pcc0}" ] && pass "编辑支付渠道（停用）：200、状态落库、创建时间不变" \
   || fail "编辑支付渠道: HTTP=${pu} 状态:创建时间=${pcs}(期望 0:${pcc0})"
 # 通道配置里的密钥只写不读：列表只给遮罩；带遮罩 / 留空 / 不写保存都沿用原值，填新值才替换；新建不收遮罩
@@ -3583,12 +3635,12 @@ pcfg() { curl -s --max-time 10 -o /dev/null -w "%{http_code}" -X PUT "$U/admin/p
 s1=$(pcfg '{"appId":"app81","privateKey":"pk-real-81","alipayPublicKey":"pub-81"}')
 listed81=$(curl -s --max-time 10 "$U/admin/pay/channel/page?pageNo=1&pageSize=50&code=s81_alipay" -H "Authorization: Bearer $GJWT")
 byc81=$(curl -s --max-time 10 "$U/admin/pay/channel/get-by-app-and-code?code=s81_alipay" -H "Authorization: Bearer $GJWT")
-s2=$(pcfg '{"appId":"app81b","privateKey":"******","alipayPublicKey":"pub-81"}'); k2=$(q "SELECT config::json->>'privateKey' || '|' || (config::json->>'appId') FROM pay_channels WHERE id=${pcid:-0}")
-s3=$(pcfg '{"appId":"app81b","alipayPublicKey":"pub-81"}'); k3=$(q "SELECT config::json->>'privateKey' FROM pay_channels WHERE id=${pcid:-0}")
-s4=$(pcfg '{"appId":"app81b","privateKey":"pk-new-81","alipayPublicKey":"pub-81"}'); k4=$(q "SELECT config::json->>'privateKey' FROM pay_channels WHERE id=${pcid:-0}")
+s2=$(pcfg '{"appId":"app81b","privateKey":"******","alipayPublicKey":"pub-81"}'); k2=$(q "SELECT config::json->>'privateKey' || '|' || (config::json->>'appId') FROM finance_channels WHERE id=${pcid:-0}")
+s3=$(pcfg '{"appId":"app81b","alipayPublicKey":"pub-81"}'); k3=$(q "SELECT config::json->>'privateKey' FROM finance_channels WHERE id=${pcid:-0}")
+s4=$(pcfg '{"appId":"app81b","privateKey":"pk-new-81","alipayPublicKey":"pub-81"}'); k4=$(q "SELECT config::json->>'privateKey' FROM finance_channels WHERE id=${pcid:-0}")
 mk81=$(curl -s --max-time 10 -X POST "$U/admin/pay/channel/create" -H "Authorization: Bearer $GJWT" -H "$CT" \
   -d '{"code":"s81_masked","platformCode":"alipay","method":"alipay","displayMode":"REDIRECT_URL","config":"{\"appId\":\"x\",\"privateKey\":\"******\"}"}')
-nmk81=$(q "SELECT COUNT(*) FROM pay_channels WHERE code='s81_masked'")
+nmk81=$(q "SELECT COUNT(*) FROM finance_channels WHERE code='s81_masked'")
 [ "$s1" = "200" ] && ! grep -q "pk-real-81" <<< "$listed81$byc81" && grep -q 'privateKey\\":\\"\*\*\*\*\*\*' <<< "$listed81" && grep -q "pub-81" <<< "$listed81" \
   && [ "$s2" = "200" ] && [ "$k2" = "pk-real-81|app81b" ] && [ "$s3" = "200" ] && [ "$k3" = "pk-real-81" ] && [ "$s4" = "200" ] && [ "$k4" = "pk-new-81" ] \
   && grep -q "PAY_CHANNEL_SECRET_REQUIRED" <<< "$mk81" && [ "$nmk81" = "0" ] \
@@ -3607,7 +3659,7 @@ badact=$(q "SELECT COALESCE(string_agg(DISTINCT permission, ' '), '') FROM syste
 MODSRC="$HERE/../../Neton"
 if [ -d "$MODSRC" ]; then
   # gateway 模块在服务端仓 module-gateway/，其余是 Neton/ 下的通用模块
-  for d in "$MODSRC"/neton-application-module-{system,infra,account,member,payment,platform} "$BACKEND_DIR/module-gateway"; do
+  for d in "$MODSRC"/neton-application-module-{system,infra,account,member,finance,platform} "$BACKEND_DIR/module-gateway"; do
     grep -rhoE '@Permission\("[^"]+"\)' "$d/src/commonMain/kotlin" 2>/dev/null | sed 's/@Permission("//;s/")//'
   done | sort -u > /tmp/netonapi-backend-perms.txt
   q "SELECT DISTINCT permission FROM system_menus WHERE permission <> '' AND status = 1" | sort -u > /tmp/netonapi-menu-perms.txt
@@ -3632,14 +3684,16 @@ msgctr=$(q "SELECT COUNT(*) FROM system_menus WHERE status=1 AND permission LIKE
 deadpg=$(q "SELECT COUNT(*) FROM system_menus WHERE component IN ('pay/notify/index','pay/app/index') AND status=1")
 leftget=$(q "SELECT COUNT(*) FROM system_menus WHERE permission ~ '^gateway:[a-z_]+:get$'")
 gworder=$(q "SELECT string_agg(path, ',' ORDER BY sort) FROM system_menus WHERE type=2 AND status=1 AND parent_id=(SELECT id FROM system_menus WHERE name='AI 网关' AND type=1 AND parent_id=0)")
-# 钱包两页必须挂在支付中心底下（V012 的挪动曾因改名而落空，把它们埋在停用目录里）
-wallet=$(q "SELECT COUNT(*) FROM system_menus WHERE status=1 AND component IN ('pay/wallet/balance/index','pay/wallet/rechargePackage/index') AND parent_id=(SELECT id FROM system_menus WHERE name='支付中心' AND type=1 AND parent_id=0)")
+# V031 将两个旧钱包页换成财务中心的用户余额页，旧页和失效的授权都应下架。
+oldwallet=$(q "SELECT COUNT(*) FROM system_menus WHERE status=1 AND component IN ('pay/wallet/balance/index','pay/wallet/rechargePackage/index')")
+resolver=$(q "SELECT string_agg(r.code,',' ORDER BY r.code) FROM system_role_menus rm JOIN system_roles r ON rm.role_id=r.id JOIN system_menus m ON rm.menu_id=m.id WHERE m.permission='gateway:settlement:resolve' AND r.code <> 'super_admin'")
+wallet=$(q "SELECT COUNT(*) FROM system_menus WHERE status=1 AND component='pay/consumption-balance/index' AND parent_id=(SELECT id FROM system_menus WHERE name='财务中心' AND type=1 AND parent_id=0)")
 # 授权行不得指向已停用的菜单：留着不越权，但会让角色管理页面勾着一堆看不见的东西
 ghost=$(q "SELECT COUNT(*) FROM system_role_menus rm JOIN system_menus m ON m.id=rm.menu_id JOIN system_roles r ON r.id=rm.role_id WHERE m.status=0 AND r.code <> 'super_admin'")
-[ "$top1" = "AI 网关" ] && [ "$gone" = "0" ] && [ "$msgctr" = "0" ] && [ "$deadpg" = "0" ] && [ "$leftget" = "0" ] && [ "$wallet" = "2" ] && [ "$ghost" = "0" ] \
+[ "$top1" = "AI 网关" ] && [ "$gone" = "0" ] && [ "$msgctr" = "0" ] && [ "$deadpg" = "0" ] && [ "$leftget" = "0" ] && [ "$wallet/$oldwallet/$resolver" = "1/0/finance" ] && [ "$ghost" = "0" ] \
   && [ "$gworder" = "overview,log,channel,price,user-price,token,group,redemption,settlement" ] \
   && pass "菜单：AI 网关排第一且内部按使用频率排序，6 类无关页面下架，两个后端 404 的死页面也下架，权限动词无 :get 残留" \
-  || fail "菜单: 第一组=$top1 无关页残留=$gone 消息中心残留=$msgctr 死页面残留=$deadpg 残留get=$leftget 钱包页归位=$wallet 幽灵授权=$ghost 网关顺序=$gworder"
+  || fail "菜单: 第一组=$top1 无关页残留=$gone 消息中心残留=$msgctr 死页面残留=$deadpg 残留get=$leftget 余额页/旧钱包/复核角色=$wallet/$oldwallet/$resolver 幽灵授权=$ghost 网关顺序=$gworder"
 
 # 2) 四个预置角色存在
 roles=$(q "SELECT string_agg(code, ',' ORDER BY sort) FROM system_roles WHERE code<>'super_admin' AND status=1")
@@ -3660,7 +3714,7 @@ done
 has() { python3 -c "import sys,json;print('yes' if '$2' in json.load(open('/tmp/ng-pi-$1.json'))['data']['permissions'] else 'no')" 2>/dev/null; }
 menus() { python3 -c "import sys,json;print(','.join(m['name'] for m in json.load(open('/tmp/ng-pi-$1.json'))['data']['menus']))" 2>/dev/null; }
 sup_ok=$(has support gateway:quota:grant); sup_no=$(has support gateway:channel:update); sup_menu=$(menus support)
-[ "$sup_ok" = "yes" ] && [ "$sup_no" = "no" ] && [ "$sup_menu" = "AI 网关,会员中心,支付中心" ] \
+[ "$sup_ok" = "yes" ] && [ "$sup_no" = "no" ] && [ "$sup_menu" = "AI 网关,会员中心,财务中心" ] \
   && pass "客服：能发放额度（客诉补偿），改不了上游渠道；侧栏只有三组业务菜单" \
   || fail "客服权限: 发额度=$sup_ok 改渠道=$sup_no 菜单=$sup_menu"
 fin_pay=$(has finance pay:channel:create); fin_order=$(has finance pay:order:query)
@@ -3819,6 +3873,8 @@ ok96=$(wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m
 [ "$fr96" -ge 1 ] && [ "$ok96" = "1" ] \
   && pass "Gemini 流式 → OpenAI 上游：${fr96} 帧 Gemini candidates，结算 1 行（stream=1）" \
   || fail "Gemini 流式跨协议不对: 帧=${fr96}(期望≥1) 结算行=${ok96}(期望1) body=$(printf '%s' "$gs96" | head -c 200)"
+
+source "$HERE/settlement-regression.sh"
 
 echo "═══ 结果：$PASS passed, $FAIL failed ═══"
 [ "$FAIL" -eq 0 ] || { echo "详细日志见 $LOGS/"; exit 1; }

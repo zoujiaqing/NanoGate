@@ -137,7 +137,7 @@ for name, typ, url, models, caps, prio, key in CHANNELS:
     # 与管理台新建表单提交的同一整包：没填的可选项是空串
     CH_IDS[name] = admin("POST", "/gateway/channel/create", {
         "name": name, "type": typ, "baseUrl": url, "models": "", "capabilities": caps, "priority": prio, "weight": 1,
-        "costSource": "official", "costDiscount": "0.6", "keys": [key], "status": 1, "groups": "default",
+        "costSource": "official", "keys": [key], "status": 1, "groups": "default",
         "modelMapping": "", "paramOverride": "", "proxyUrl": "", "apiVersion": "", "providerConfig": "",
         "upstreamPricingFormat": "", "upstreamPricingUrl": "", "upstreamGroupRatio": "1", "upstreamCreditRate": "1", "remark": ""})
 check(True, "建渠道（管理台写法）：OpenAI 兼容 ×2（一条故障）、Anthropic、Gemini")
@@ -159,7 +159,7 @@ for model, (pin, pout) in PRICES.items():
 check(True, "定价：5 个模型（上架）")
 for model in PRICES:
     serving = [CH_IDS[n] for n, _, _, models, *_ in CHANNELS if model in models.split(",")]
-    admin("PUT", "/gateway/channel/model-routes", {"model": model, "routes": [{"channelId": i, "upstreamModel": None} for i in serving]})
+    admin("PUT", "/gateway/channel/model-routes", {"model": model, "routes": [{"channelId": i, "upstreamModel": None, "costDiscount": "0.6"} for i in serving]})
     got = {r["channelId"] for r in admin("GET", f"/gateway/channel/model-routes?model={model}") if r["serving"]}
     check(got == set(serving), f"服务上游：{model} → {len(serving)} 个渠道", f"{got} vs {serving}")
 

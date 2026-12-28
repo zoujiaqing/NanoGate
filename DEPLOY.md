@@ -3,11 +3,31 @@
 单机 Docker 部署。PostgreSQL 与 Redis 都在 compose 内，不需要另外准备数据库。
 （产品曾用名 NewGate；外层目录名 `NewGate/` 是本地布局名，暂不随改名变动。三个子仓库目录与 GitHub 仓库同名：`netonapi-backend/`、`netonapi-frontend/`、`netonapi-client/`。）
 
+## 1.2.0 构建与升级
+
+在编排仓根目录运行 `./scripts/prepare-release.sh /绝对路径/新目录`。目标目录必须尚未创建。准备脚本复制三个产品仓当前源码，按 `deploy/dependencies.lock` 选择 17 个共享模块以及 GeoLite4K、neton-ai 源码的提交。优先使用 `NETON_SOURCES`、相邻 `neton-application` 或 `Neton` 下已有的 Git 对象，缺少时从指定远端拉取。源目录可以停留在其他开发分支。生成的 `source-revisions.txt` 和 `source-sha256.txt` 分别标注来源和实际复制的文件摘要，包含尚未提交的源码差异。配置密钥在准备完成后单独填写。
+
+使用输出目录下的 `NewGate` 构建。服务端固定 Kotlin 2.5.0、KSP 2.3.14、kotlinx.serialization 1.13.0、Gradle 8.14.4 和 Maven 版 Neton 1.2.0-beta.1。后端随仓提供共享模块使用的迁移生成器。两个应用均用锁文件和 pnpm 11.25.0。上游已包含 system 测试迁移，`prepare-infra-tests.py` 在副本内核对迁移前提并调整事件写入完成信号，原共享仓不变。
+
+本次依赖基线对应 `neton-application` 提交 `e0649c4`。框架及 KSP 处理器统一使用 `netonVersion`，Neton AI 使用本地锁定的 0.4.0 提交，未推送前需要本地已有对应 Git 对象。GeoLite4K 使用与上游相同的源码提交，和业务模块一起用 Kotlin 2.5.0 编译。两端工作区组件均来自独立仓 `neton-application-front-workspace`。
+
+从已执行 gateway V033 的旧基线升级，先应用 **7 项共享模块迁移**。account V003–V004 新增会话记录及索引，system V005 扩展操作审计，infra V003–V006 更新存储配置和外部目录索引。升级前保存 `infra_file_configs` 的主配置编号，按 `path` 检查 `infra_files` 中 `mime_type='inode/directory'` 的重复记录。重复路径会阻止唯一索引建立。infra V003 会清除原主配置标记，未指定主配置时使用默认存储。升级后核对上传及历史文件读取，按需要重新测试并启用主配置。勿在生产环境执行测试夹具脚本。
+
+升级时暂停接流，备份数据库并记录各账户和 Key 的预留，排空在途请求，停止旧实例。应用所有待执行迁移，包括网关 V031–V040。V034 停用已无对应接口的存储配置删除权限。V035 在 PostgreSQL 的 pay_refunds 上安装分次退款触发器，迁移账号需要相应权限。管理端和后端一同更新，核对定价与权限再接流。详见[版本说明和只读对账查询](netonapi-backend/docs/releases/1.0.1.md)。
+
+### Finance 升级边界
+
+从 gateway V035 的 57 项基线升级时，先备份、排空在途请求、停止旧服务，再运行新版的 `migrate up` 和 `migrate verify`。后端模块为 `module-finance`，管理端为 `front-finance`，用户端沿用上游的 `client-payment`。旧 API、`pay:*` 权限和数据库迁移标识 `payment` 保持兼容。请勿手工重命名迁移记录。
+
+1. 旧库和新库均先执行至 payment V003 和 gateway V035，保留旧 SQL 校验和。随后 payment V004/V005 更新财务菜单和钱包页面，V006 将表原地改名为 `finance_*`，gateway V036 更新分次退款函数。V036 完成后共 61 项。1.1.0 继续应用 gateway V037 新建媒体费率、任务表和索引，共 62 项。1.2.0 再应用 V038 扩展渠道能力字段，V039 保存 Wan 图片任务结果与到期时间，共 64 项。V040 新增可灵规格费率，共 65 项。见[升级、回退和模型配置](netonapi-backend/docs/releases/1.2.0.md)。
+2. 对照升级前的记录核对账户余额、预留、Key 用量及流水。新版 `scripts/settlement-audit.sql` 用于 Finance 库。仍在使用 gateway V035 的环境需使用同版脚本。新旧后端不得混跑，回滚须配套恢复切换前的数据库和程序。
+3. 在实际部署的 `config/application.conf` 中同步 `[finance]` 开关，保留 `enabled=true`、`billing=true`。本项目默认关闭红包和个人转账。手动入账无需启用任何支付渠道。上线前复核财务和只读角色的菜单、页面及接口权限。
+4. 两个已编译的本机 PostgreSQL 版本可通过 `./scripts/test-finance-upgrade.sh /绝对路径/V035可执行文件 /绝对路径/Finance可执行文件` 验证升级、重复迁移和分次退款。脚本只使用临时 PostgreSQL 集群。
+
 ## 依赖仓库布局
 
 `netonapi-backend/settings.gradle.kts` 里写死了 `../../Neton/<repo>`：本仓必须正好在那层目录的**两层深处**，
-套件契约与六个 canonical 模块必须落在同层的 `Neton/` 下。Neton 框架、neton-ai 与 geolite4k 从 Maven Central 下载
-（版本见 `netonapi-backend/gradle.properties`），不需要源码。
+套件契约与六个 canonical 模块必须落在同层的 `Neton/` 下。框架从 Maven Central 下载。1.2.0 使用同级 Neton/neton-ai 的 0.4.0 锁定源码。详见[媒体网关部署与计费](netonapi-backend/docs/releases/1.1.0.md)。
 外层目录名（`Neton`、`NewGate`）也是契约的一部分——`netonapi-backend/Dockerfile` 的 `COPY` 源同样写死了它们。
 
 ```
@@ -18,11 +38,13 @@ projects/
 │   ├── neton-application-module-infra/
 │   ├── neton-application-module-account/
 │   ├── neton-application-module-member/
-│   ├── neton-application-module-payment/
+│   ├── neton-application-module-finance/
 │   ├── neton-application-module-platform/
-│   ├── neton-application-front/            # 前端底座包（两个前端镜像都需要）
-│   ├── neton-application-front-{system,infra,account,member,payment,platform}/
-│   └── neton-application-client-{account,member,payment}/   # 控制台模块
+│   ├── geolite4k/
+│   ├── neton-application-front-workspace/
+│   ├── neton-application-front/            # 前端管理端底座包
+│   ├── neton-application-front-{system,infra,account,member,finance}/
+│   └── neton-application-client-{account,member,finance}/   # 控制台模块
 └── NewGate/                                # 本仓（含 docker-compose.yml）
     ├── netonapi-backend/                            # 服务端（含网关模块 module-gateway/，Dockerfile 在此）
     ├── netonapi-frontend/                      # 管理后台（含网关页面 packages/front-gateway/）
@@ -31,9 +53,18 @@ projects/
 
 **构建前提**：上面所有仓库都是公开的，只凭公开源码即可构建。
 
-**验证状态**：正式环境（首尔）目前是 systemd 直接运行二进制与 Next 服务，不经 Docker。下文的 Docker 路径
-（后端、两个前端镜像与 Caddy 边缘）还没有在实机上构建过；`COPY` 布局按 `settings.gradle.kts` 与各前端的 `file:` 依赖推导。
-首次 `docker compose build` 失败时，先核对 `COPY` 是否与 `settings.gradle.kts` 一致。
+首尔正式环境由 systemd 直接运行二进制与 Next 服务。1.0.1 的 Compose 演练在独立 Linux 虚拟机中进行，使用临时密钥、隔离数据库和回环端口。构建与验收范围见[回归记录](docs/1.0.1-regression.md)。
+
+三个产品镜像的目标架构均为 `linux/amd64`。在准备目录的根层运行下列命令，需要 BuildKit。若使用 Apple Silicon，构建器还需支持执行 amd64 程序。后端构建阶段固定使用 Temurin 17 Jammy，以便在该环境中正确解压 Kotlin/Native 工具链。
+
+```bash
+for product in backend frontend client; do
+  docker build --platform linux/amd64 -f "NewGate/netonapi-$product/Dockerfile" \
+    -t "netonapi-$product:1.2.0-rc" . || exit 1
+done
+```
+
+在隔离环境中将 Compose 的 `migrate` 和 `netonapi` 指向同一个后端候选镜像，`front` 指向管理端，`console` 指向用户端。四项均设置 `platform: linux/amd64`。使用独立卷及本机回环端口，备好测试专用的 `.env` 和覆盖文件后，执行 `docker compose up -d --no-build --pull never --wait`。核对容器实际镜像 ID、迁移退出码、后端版本与 `/health` 中的数据库状态，并从 Caddy 两个入口验证管理端和用户端。公网域名、TLS 和真实回调需在相应部署环境另行验证。
 
 ## 本机开发（不经 Docker）
 
@@ -108,12 +139,14 @@ API 客户端（OpenAI / Anthropic / Gemini SDK）的 base URL 用 `8888`（生�
 
 ## 定价与毛利
 
+转发前逐条比较实际路线的各档输入、输出、缓存读写或按次价格。预估亏损的路线会被跳过，所有路线均不可用时返回 503 并释放预留。缓存价 0 按同档输入价处理。渠道模型配置必须显式提供 `costDiscount`，模型别名按上游名保存。先缩放单价，再按每个 token 分项向上取整。历史账单沿用原有金额。
+
 计价是**双轨**的，两轨都固化在每笔请求的定价快照里，事后可逐笔核算毛利：
 
 | 轨道 | 公式 | 落到哪 |
 |---|---|---|
 | 售价（收入） | 官方价 × 加价率（本模型单独设的优先，否则全站加价率），或逐项填的固定售价；再 × 用户所在分组的倍率 | 用户扣款 `charged` |
-| 成本 | **实际打给上游的模型**的官方价 × 渠道 `cost_discount`（渠道做了模型映射时按映射目标算，映射目标没定价则按请求模型） | 结算行与用量日志的 `cost`，不动用户余额 |
+| 成本 | 优先使用生效的渠道成本行，否则用上游模型官方价 × 该渠道的模型倍率，映射目标没定价时回到请求模型官方价 | 结算行与用量日志的 `cost`，不动用户余额 |
 
 完整规则见 [`netonapi-backend/docs/gateway-pricing-spec.md`](./netonapi-backend/docs/gateway-pricing-spec.md)。
 
@@ -147,6 +180,16 @@ API 客户端（OpenAI / Anthropic / Gemini SDK）的 base URL 用 `8888`（生�
 - 定价数据非法（价格串坏、`sale_override` 不是合法 JSON、倍率配错）时请求在入口就被拒
   （`500 model_pricing_invalid`），不会带着坏价进入结算；已在途请求的快照损坏则保留预留转人工复核。
 
+## 结算恢复
+
+`gateway-settlement-recovery` 每分钟扫描一次。在 `infra_jobs` 确认启用。订单未发送且超过 60 秒时自动释放。已发送且自创建超过 35 分钟仍无结果时转人工。按 token 收费的响应缺少有效用量时直接转人工。已落库的待扣和待释放任务按原记录重放。每次最多领取 20 笔，默认重试 8 次。告警脚本同时监控任务心跳、等待时长和持有金额。
+
+从请求创建起满 60 分钟，恢复任务自动释放无计量、无已记金额且两侧预留相符的待复核单。释放不扣款、不增加 Key 用量，不生成消费流水或零元消费日志。系统裁决在同一事务写入 `gateway_settlement_reviews`，操作人 `actor_id=0`、策略 `unmetered_timeout_v1`。已释放订单不得事后补扣。平台自行承担无法确认的成本风险。
+
+已发送且无响应的订单先在第 35 分钟后转复核。超过 60 分钟的历史在途单也按此规则执行，通常需要两轮扫描。每分钟一轮，批次积压或故障会延迟处理。仅当 `usage_json` 为空、四项用量、实收与成本全为零、无对应扣款且预留核对通过时才自动释放。已有计量或金额时按原记录核实。账务不平或审计失败会回滚并退避，值班人员应立即核查并修复差异，恢复后自动重试。
+
+财务在“结算待处理”核对平台请求记录和冻结快照，填写处理依据。可以提前释放无法确认应收的订单。仅按原金额或有可靠计量的补录用量扣款。操作需要 `gateway:settlement:resolve`。快照损坏禁止按实时价格扣款，账户与 Key 预留不一致应先核账。裁决与资金变动一同提交。普通余额调整不会解除单笔预留。
+
 ## 收款与获客
 
 下面几条都是「不配就不可用」，而**启动检查不会拦** —— 它只覆盖密钥与数据库，
@@ -156,7 +199,7 @@ API 客户端（OpenAI / Anthropic / Gemini SDK）的 base URL 用 `8888`（生�
 
 ### 充值：`QUOTA_PER_PRICE_UNIT`（不设 = 收不到钱）
 
-每 1 单位 `pay_orders.price`（法币最小单位，如「分」）发多少 μUSD 额度（1 USD = 1000000 μUSD）。
+每 1 单位 `finance_orders.price`（法币最小单位，如「分」）发多少 μUSD 额度（1 USD = 1000000 μUSD）。
 
 **不设的后果是在线充值不开通**：充值页只提示「暂未开通在线充值，请联系客户经理为您充值」，直接调接口会拿到
 `503 RECHARGE_UNAVAILABLE`，后端日志记一行 `recharge rejected: online top-up is not configured (set NETONAPI_QUOTA_PER_PRICE_UNIT)`。
@@ -166,12 +209,14 @@ API 客户端（OpenAI / Anthropic / Gemini SDK）的 base URL 用 `8888`（生�
 
 额度由服务端按这个汇率算出，**不接受客户端指定** —— 客户端能同时填 price 与 amount 就等于自己给自己定价。
 
-控制台「充值与流水」页的在线充值走的就是这条：读 `GET /app/pay/channel/list`（运营在管理台
-管理台「支付中心 → 支付渠道」里启用的渠道）→ 用户选渠道、填金额（元）→ `POST /app/gateway/recharge`
+控制台「充值与流水」页的在线充值走的就是这条：读 `GET /app/pay/channel/list`（运营在
+管理台「财务中心 → 支付渠道」里启用的渠道）→ 用户选渠道、填金额（元）→ `POST /app/gateway/recharge`
 → 按渠道的 `displayMode` 处理：`REDIRECT_URL` 新窗口打开收银台，`QR_CODE` 页内画码，`SDK_PARAMS`
 原样展示参数 → 每 2 秒轮询 `GET /app/gateway/recharge/get/{id}` 直到已支付，然后刷新余额。
 轮询最多 10 分钟，超时只是不再等，回调到账不受影响。**没有启用任何渠道时该卡片只显示提示**，
-用户只能走兑换码 —— 所以上线前先在管理台把渠道配好并用沙箱渠道走一遍。
+仍可由管理员手动入账，无需配置在线支付。
+
+沙箱仅限隔离的 dev/test 环境，需同时设置 `NETON_PAYMENT_ALLOW_MOCK=true` 和系统设置 `payment.mock.enabled=true`。生产环境不配置模拟支付开关。
 
 ### 支付回调地址：`PAY_NOTIFY_BASE` / `PAY_RETURN_URL`（要收真钱就得设）
 
@@ -276,10 +321,13 @@ OpenAI 形状的错误原样塞给 Anthropic SDK）。
 | 能力 | 覆盖端点 |
 |---|---|
 | `chat` | `/v1/chat/completions`、`/v1/responses`（仅 OpenAI 兼容 / Azure 渠道参与路由）、`/v1/messages`、Gemini `:generateContent` |
+| `compact`、`moderation` | `/v1/responses/compact`、`/v1/moderations`，审核须按次定价 |
+| `thinking`、`cache` | Chat 的可选 neton 控制参数 |
 | `embeddings` | `/v1/embeddings`、Gemini `:embedContent` / `:batchEmbedContents` |
 | `rerank` | `/v1/rerank`（Jina / Cohere 形状，仅 OpenAI 兼容渠道）。上游 usage 只有 `total_tokens` 时全部按输入计价 |
 | `audio` | `/v1/audio/speech`（JSON 进、音频二进制出，按 `input` 字符数计「输入价」，即每百万字符的价）、`/v1/audio/transcriptions` 与 `/v1/audio/translations`（multipart 原样透传，只改写 `model`；`response_format=text` 时按上游的 text/plain 回）。转写模型上游多半不给 usage，定价填「按次」；gpt-4o-transcribe 这类给 usage 的按 token 计 |
-| `images` | `/v1/images/generations`（仅 OpenAI 兼容 / Azure 渠道）。DALL·E 这类响应没有 usage，定价里必须填「按次」；gpt-image-1 按 token 计价的填 token 价并配「默认输出上限」 |
+| `videos` | `/v1/videos` 及异步查单、下载、remix。需配置媒体单价与计费单位。可灵和即梦请另加 video_kling 或 video_jimeng，详见[原生视频配置](netonapi-backend/docs/releases/1.1.0.md) |
+| `images` | `/v1/images/generations`、`/v1/images/edits`、`/v1/images/tasks/{id}`（原生路径与编辑支持见 [1.2.0](netonapi-backend/docs/releases/1.2.0.md)）。DALL·E 这类响应没有 usage，定价里必须填「按次」；gpt-image-1 按 token 计价的填 token 价并配「默认输出上限」 |
 
 - 默认只有 `chat`。**升级后确实提供向量的渠道必须补上 `embeddings`**，否则该端点会明确回 `404 model_not_found`——
   宁可报错，也不把向量请求送进 chat 上游、再用上游的 404 来发现配错（那时钱已预留、日志已脏、重试已撞三遍）。
@@ -310,9 +358,9 @@ OpenAI 形状的错误原样塞给 Anthropic SDK）。
 - [ ] 按 token 计价的模型配了「默认输出上限」，否则请求必须自带 `max_tokens`
 - [ ] 提供向量的渠道已声明 `embeddings` 能力（默认只有 `chat`，未声明的端点会 404）
 - [ ] 每条渠道都点过「测试连通」；Azure 渠道的模型映射目标是部署名、`api_version` 与你的资源匹配
-- [ ] 管理台「支付中心 → 支付渠道」里至少启用了一条真实渠道（编码业务唯一、填好平台编码与商户凭据 JSON），
-      并用沙箱渠道把「下单 → 付款 → 到账」走通过一次
-- [ ] 定期查看管理台「结算待处理」：这些记录仍占用用户预留额度，需人工裁定
+- [ ] 仅在线支付模式需要在管理台「财务中心 → 支付渠道」启用真实渠道（编码业务唯一、填好平台编码与商户凭据 JSON），
+      并在隔离测试环境验证沙箱下单和到账。仅手动充值时验证入账、幂等和流水即可。
+- [ ] 定期查看管理台「结算待处理」：检查账务冲突和有计量证据的订单。没有用量和金额且预留一致的订单到期由系统自动释放
 - [ ] 生产已设 `ADMIN_SITE` / `CONSOLE_SITE` 域名并叠加 `deploy/docker-compose.prod.yml`；别把 `8800` 直连口暴露到公网
 - [ ] 已设 `PUBLIC_API_URL`（容器内 `NETONAPI_PUBLIC_API_URL`），否则控制台的接入说明只能显示占位符
 - [ ] 控制台已开放**自助注册**（`/register`，无需邀请码）：不想开放注册就在反代层挡掉该路径，或要求邀请码
@@ -329,7 +377,7 @@ OpenAI 形状的错误原样塞给 Anthropic SDK）。
 
 | 路径 | 去向 |
 |---|---|
-| `/admin/*` `/app/*` `/manage/*` `/platform/order*` `/v1/*` `/v1beta/*` | 后端 `netonapi:8800`（SSE 关闭缓冲） |
+| `/admin/*` `/app/*` `/manage/*` `/platform/order*` `/v1/*` `/v1beta/*` `/kling/v1/videos/*` `/jimeng` `/jimeng/` | 后端 `netonapi:8800`（SSE 关闭缓冲） |
 | 其余（含管理台自己的 `/platform/api` 等页面） | 管理台 `front:3000` |
 | `CONSOLE_SITE` 整站 | 控制台 `console:3000`（它自带 `/api/backend` 服务端代理，不直连） |
 
@@ -357,7 +405,7 @@ Caddy 与控制台在 compose 默认网络里固定为 `172.28.0.10` / `172.28.0
 
 ## 管理台角色与菜单
 
-「支付中心 → 用户余额」管理 NetonAPI 的消费余额，支持按用户 ID 或用户名查询、手动入账、赠送、撤回和流水分页。支付模块维护消费账本，AI 网关的「用量日志」记录请求和计费明细。
+「财务中心 → 用户余额」管理 NetonAPI 的消费余额，支持按用户 ID 或用户名查询、手动入账、赠送、撤回和流水分页。支付模块维护消费账本，AI 网关的「用量日志」记录请求和计费明细。
 
 升级到 gateway V031 时，先停掉旧版应用和结算 worker。用包含 payment V003 和 gateway V031 的新版后端执行 `migrate up`，再启动新版后端并发布包含新页面的管理前端。V031 保留现有余额、在途预留、流水编号与凭据，并将旧表保留为 `*_legacy` 快照。新版开始写账后，如需回滚，必须先对账并处理这段期间的变动。
 
@@ -375,7 +423,7 @@ Caddy 与控制台在 compose 默认网络里固定为 `172.28.0.10` / `172.28.0
 在「系统管理 → 用户管理」建账号后，到「角色管理」里勾一个角色即可，不必再逐条勾菜单。
 超级管理员（`admin`）绕过权限校验，**上线前务必改掉它的默认密码**，日常操作用上面四个角色。
 
-侧栏只保留与本产品相关的 38 个页面：AI 网关排第一组，其后是会员中心、支付中心、系统管理、基础设施。
+侧栏按角色权限和模块开关显示页面：AI 网关排第一组，其后是会员中心、财务中心、系统管理、基础设施。
 开放平台、会员签到 / 积分 / 等级 / 标签 / 分组、转账 / 提现 / 钱包冻结、文件管理、站内信、社交用户
 这些继承自通用脚手架的页面已停用（`system_menus.status = 0`）。**要用回它们不需要改代码**：
 在「系统管理 → 菜单管理」里把对应行改成启用即可；开放平台还需要把 `front-platform` 加回
@@ -422,7 +470,7 @@ systemctl daemon-reload && systemctl enable --now netonapi-watch.timer
 | 存活/就绪 | `GET /health`：`200 {"status":"ok"}`；数据库不可达 `503 {"status":"degraded"}` |
 
 成本曲线、渠道故障率、单用户消耗这些运营视图，现阶段就是对 `settlement.finalized` 行做聚合——
-它写在结算事务提交之后，worker 重放的结算也会打，所以与账本一一对应。
+它在事务内输出，worker 重放也会打。事务可能随后回滚，核账应以已提交的订单、用量和交易流水为准。
 
 ## 反向代理
 
@@ -509,11 +557,11 @@ allowed_networks = "10.20.0.0/16"      # CIDR：这些网段放行（端口仍�
   交叉编译 Linux 时再加 `-PnativeTargets=macosArm64,linuxX64`。默认用 Maven Central 发布版时都不需要。
 - **运行时依赖**：EL10 要装 `libxcrypt-compat`（二进制链的是 `libcrypt.so.1`），否则启动即
   `libcrypt.so.1 => not found`。`ldd netonapi | grep "not found"` 应为空。
-- **前端在目标机构建**：Node 24 + pnpm 11.20，按 Dockerfile 的布局把 `Neton/` 与 `NewGate/` 两层
+- **前端在目标机构建**：Node 24 + pnpm 11.25.0，按 Dockerfile 的布局把 `Neton/` 与 `NewGate/` 两层
   放到同一父目录下 `pnpm install --frozen-lockfile && pnpm --filter … build`；4G 内存要加 swap。
   构建产物目录可整体拷走（node_modules 里没有指出仓库的软链）。用 `next start -H 127.0.0.1` 起。
 - **边缘**：Caddy 按域名分流——管理台域名下把 `/admin/* /app/* /manage/* /platform/*` 转后端（同源，
-  理由见上节），控制台域名整站转控制台，API 域名只放行 `/v1/* /v1beta/* /health
+  理由见上节），控制台域名整站转控制台，API 域名只放行 `/v1/* /v1beta/* /kling/v1/videos/* /jimeng /jimeng/ /health
   /app/pay/channel-notify/*`、其余 404。后端设 `NETON_ROUTING__RATELIMIT__TRUSTED_PROXIES=127.0.0.1,::1`，
   控制台只监听 `127.0.0.1`（它透传的 `X-Forwarded-For` 才可信）。
 - **后端监听地址**：框架目前写死监听 `0.0.0.0`（`server.host` 不生效），8800 与 Next 的端口要靠
@@ -626,3 +674,33 @@ pg_restore --no-owner -d netonapi_restore /data/backups/netonapi/netonapi-<时�
 ```
 
 渠道密钥用 `CHANNEL_KEY_ENC_KEY` 加密存储：恢复到新机器时要带上同一个密钥，否则渠道全部解不开。密钥与备份分开保管。
+
+## 1.0.1 灰度核账
+
+先记录运行版本、迁移版本和 UTC 账期。将源库留在原版本，使用隔离数据库、独立 Redis 或 KeyDB、独立密钥和无外网的网络命名空间演练升级。副本从一致性备份恢复，不给它接收线上回调、外发通知或调用供应商的机会。服务端启动前执行两次 `migrate up`，确认第二次没有新迁移。等待恢复任务扫描一次，核对账户、Key、终态订单、流水和待复核预留。缺少独立缓存实例时要先补齐，再启动副本。
+
+在 V031 及以上数据库上，用现有只读连接和毫秒级 Unix 时间戳执行[对账查询](scripts/settlement-audit.sql)。使用 `[start_ms,end_ms)` 半开区间，确保起止时间与账单时区一致。
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -v start_ms="$START_MS" -v end_ms="$END_MS" \
+  -f scripts/settlement-audit.sql
+```
+
+- `snapshot` 检查全量余额、用户和 Key 两侧预留、无对应结算的消费流水。该检查假设期初余额也有流水，消费账户未被其他应用共同占用。迁入余额、账务归档及硬删除令牌要另外核实。
+- `payment` 和 `refund` 按支付和退款成功时间分别汇总。退款缺少成功时间时优先用扣回流水时间，分次退款按累计差额核对。法币列以渠道最小单位表示，入账列用 μUSD。`orphan` 按充值单入账时间反查支付单。历史支付若已被清理，用备份核对原始入账，避免重复补发。实际渠道需用独立商户账单逐笔核对商户单号、渠道交易号、退款、币种、金额、费率与净额。
+- `settlement` 和 `provider` 按请求创建时间统计。渠道维度的成本来自平台记录，实际应付需与同期供应商的分项用量及费用核对。留意跨期请求、缓存口径、阶梯、重试和折扣。不能从时间和模型推断唯一匹配。
+- 仅手动充值时，按 `manual` 结果检查入账、赠送、撤回、唯一凭据、操作人、备注和每次变动后的余额。老版 `grant` 与 `revoke` 可能没有操作人字段，另核对工单。对公收款仍需按凭据与财务记录核对。未启用在线支付时，沙箱记录只作测试依据。启用真实支付前应单独核对支付与退款。无原始用量的历史终态单不能直接按最新价格补扣。
+
+运行 `scripts/regression.sh` 时，管理端生产构建和用户端 Playwright 依赖就绪后，S98 会使用临时库中的只读和财务账号登录 Chromium，核实手动充值、赠送、撤回、重复凭据、待办、取消、扣费、释放、审计、两侧预留及刷新结果。单独运行 `harness/run.sh` 时设置 `NETONAPI_ADMIN_REVIEW_E2E=1` 启用这项检查。不要向线上管理端提交测试订单。
+
+### 1.0.0 旧单复算
+
+对升级前按 1.0.0 规则结算的记录，用原始快照和用量独立复算。按 1.0.0 规则，成本轨先对官方价格逐项计量再对合计乘折扣并截断。1.0.1 已改变采购成本的取整顺序，不要混用两批订单。只传输必要的用量和价格，直接送入复算器，禁止将原始快照放入公共日志。
+
+```bash
+set -o pipefail
+psql -XqAt -v ON_ERROR_STOP=1 -v start_ms="$START_MS" -v end_ms="$END_MS" \
+  -f scripts/reprice-legacy.sql | python3 scripts/reprice-legacy.py
+```
+
+复算器只输出汇总。有任何不可核实记录、差异或没有记录时均返回非零退出码。`unverified` 包含没有有效用量或缺失快照的按 token 订单。即使差异为零，该检查也只能验证平台的计价算法与历史记录一致，毛利按配置成本统计。上游账单可用时再核验外部采购差异，不影响正常结算或升级。
