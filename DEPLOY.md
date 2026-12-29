@@ -13,13 +13,13 @@
 
 从已执行 gateway V033 的旧基线升级，先应用 **7 项共享模块迁移**。account V003–V004 新增会话记录及索引，system V005 扩展操作审计，infra V003–V006 更新存储配置和外部目录索引。升级前保存 `infra_file_configs` 的主配置编号，按 `path` 检查 `infra_files` 中 `mime_type='inode/directory'` 的重复记录。重复路径会阻止唯一索引建立。infra V003 会清除原主配置标记，未指定主配置时使用默认存储。升级后核对上传及历史文件读取，按需要重新测试并启用主配置。勿在生产环境执行测试夹具脚本。
 
-升级时暂停接流，备份数据库并记录各账户和 Key 的预留，排空在途请求，停止旧实例。应用所有待执行迁移，包括网关 V031–V040。V034 停用已无对应接口的存储配置删除权限。V035 在 PostgreSQL 的 pay_refunds 上安装分次退款触发器，迁移账号需要相应权限。管理端和后端一同更新，核对定价与权限再接流。详见[版本说明和只读对账查询](netonapi-backend/docs/releases/1.0.1.md)。
+升级时暂停接流，备份数据库并记录各账户和 Key 的预留，排空在途请求，停止旧实例。应用所有待执行迁移，包括网关 V031–V041。V034 停用已无对应接口的存储配置删除权限。V035 在 PostgreSQL 的 pay_refunds 上安装分次退款触发器，迁移账号需要相应权限。管理端和后端一同更新，核对定价与权限再接流。详见[版本说明和只读对账查询](netonapi-backend/docs/releases/1.0.1.md)。
 
 ### Finance 升级边界
 
 从 gateway V035 的 57 项基线升级时，先备份、排空在途请求、停止旧服务，再运行新版的 `migrate up` 和 `migrate verify`。后端模块为 `module-finance`，管理端为 `front-finance`，用户端沿用上游的 `client-payment`。旧 API、`pay:*` 权限和数据库迁移标识 `payment` 保持兼容。请勿手工重命名迁移记录。
 
-1. 旧库和新库均先执行至 payment V003 和 gateway V035，保留旧 SQL 校验和。随后 payment V004/V005 更新财务菜单和钱包页面，V006 将表原地改名为 `finance_*`，gateway V036 更新分次退款函数。V036 完成后共 61 项。1.1.0 继续应用 gateway V037 新建媒体费率、任务表和索引，共 62 项。1.2.0 再应用 V038 扩展渠道能力字段，V039 保存 Wan 图片任务结果与到期时间，共 64 项。V040 新增可灵规格费率，与 Finance V006 合计 65 项。Finance V007–V013 再增加 7 项，当前合计 72 项。见[升级、回退和模型配置](netonapi-backend/docs/releases/1.2.0.md)。
+1. 旧库和新库均先执行至 payment V003 和 gateway V035，保留旧 SQL 校验和。随后 payment V004/V005 更新财务菜单和钱包页面，V006 将表原地改名为 `finance_*`，gateway V036 更新分次退款函数。V036 完成后共 61 项。1.1.0 继续应用 gateway V037 新建媒体费率、任务表和索引，共 62 项。1.2.0 再应用 V038 扩展渠道能力字段，V039 保存 Wan 图片任务结果与到期时间，共 64 项。V040 新增可灵规格费率，与 Finance V006 合计 65 项。Finance V007–V013 再增加 7 项，合计 72 项。再应用 [Gateway V041](docs/gateway-v041.md)，当前共 73 项。见[升级、回退和模型配置](netonapi-backend/docs/releases/1.2.0.md)。
 2. 对照升级前的记录核对账户余额、预留、Key 用量及流水。新版 `scripts/settlement-audit.sql` 用于 Finance 库。仍在使用 gateway V035 的环境需使用同版脚本。新旧后端不得混跑，回滚须配套恢复切换前的数据库和程序。
 3. 在实际部署的 `config/application.conf` 中同步 `[finance]` 开关，保留 `enabled=true`、`billing=true`。本项目默认关闭红包和个人转账。手动入账无需启用任何支付渠道。上线前复核财务和只读角色的菜单、页面及接口权限。
 4. 两个已编译的本机 PostgreSQL 版本可通过 `./scripts/test-finance-upgrade.sh /绝对路径/V035可执行文件 /绝对路径/Finance可执行文件` 验证升级、重复迁移和分次退款。脚本只使用临时 PostgreSQL 集群。

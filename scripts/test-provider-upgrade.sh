@@ -2,7 +2,7 @@
 # Run the old and new PostgreSQL executables against an isolated local cluster.
 set -euo pipefail
 old=${1:?path to the V037–V040 executable}
-new=${2:?path to the V040 / Finance V013 executable}
+new=${2:?path to the V041 / Finance V013 executable}
 [[ $old = /* && $new = /* && -x $old && -x $new ]] || exit 2
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d /tmp/neton-finance.XXXXXXXX)
@@ -31,7 +31,7 @@ sql(){ psql -XAtq -v ON_ERROR_STOP=1 "$@"; }
 migrate(){ env -i PATH="$PATH" HOME="$HOME" NETON_ENV=test NETON_DATABASE__DEFAULT__URI="$NETON_DATABASE__DEFAULT__URI" "$1" migrate "$2"; }
 migrate "$old" up
 prior=$(sql -c 'SELECT count(*) FROM neton_schema_history WHERE success')
-[[ "$prior" == 62 || "$prior" == 63 || "$prior" == 64 || "$prior" == 65 ]]
+[[ "$prior" == 62 || "$prior" == 63 || "$prior" == 64 || "$prior" == 65 || "$prior" == 72 ]]
 sql <<'SQL'
 INSERT INTO gateway_media_rates(model,unit,sizes,updated_by,updated_at) VALUES ('prior-rate','SECOND','{"1280x720":2}',1,0);
 INSERT INTO gateway_settlements(settlement_id,user_id,token_id,request_model,endpoint,status,reserved_amount)
@@ -46,7 +46,7 @@ identity=$(sql -c "SELECT 'finance_consumption_accounts'::regclass::oid,'finance
 migrate "$new" up
 migrate "$new" up
 migrate "$new" verify
-test "$(sql -c 'SELECT count(*) FROM neton_schema_history WHERE success')" = 72
+test "$(sql -c 'SELECT count(*) FROM neton_schema_history WHERE success')" = 73
 test "$(sql -c "SELECT count(*) FROM neton_schema_history WHERE module_id='payment' AND success")" = 13
 test "$(sql -c "SELECT 'finance_consumption_accounts'::regclass::oid,'finance_consumption_transactions'::regclass::oid,'finance_refunds'::regclass::oid")" = "$identity"
 test "$(sql -c "SELECT balance,reserved_balance,amount,balance_after FROM finance_consumption_accounts JOIN finance_consumption_transactions USING(user_id) WHERE ref='upgrade-check'")" = '50000|1418|50000|50000'
@@ -54,4 +54,4 @@ test "$(sql -c "SELECT models,capabilities FROM gateway_channels WHERE name='pri
 test "$(sql -c "UPDATE gateway_channels SET capabilities=repeat('chat@model,',20)||'compact@a' WHERE name='prior' RETURNING length(capabilities)")" = 229
 test "$(sql -c "SELECT remote_id,state,reserved_amount,image_result IS NULL,result_expires_at IS NULL FROM gateway_video_jobs JOIN gateway_settlements ON sid=settlement_id WHERE sid='prior-job'")" = 'old-id|in_progress|1418|t|t'
 test "$(sql -c "SELECT unit,sizes,kling_specs FROM gateway_media_rates WHERE model='prior-rate'")" = 'SECOND|{"1280x720":2}|[]'
-echo "V040 verified from $prior migrations, original Finance rows, table identity, in-flight video job and channel settings preserved"
+echo "V041 verified from $prior migrations, original Finance rows, table identity, in-flight video job and channel settings preserved"

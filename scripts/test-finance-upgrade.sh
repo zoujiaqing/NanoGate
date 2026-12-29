@@ -39,7 +39,7 @@ identity=$(sql -c "SELECT 'pay_consumption_accounts'::regclass::oid,'pay_consump
 migrate "$new" up
 migrate "$new" up
 migrate "$new" verify
-test "$(sql -c 'SELECT count(*) FROM neton_schema_history WHERE success')" = 72
+test "$(sql -c 'SELECT count(*) FROM neton_schema_history WHERE success')" = 73
 test "$(sql -c "SELECT count(*) FROM neton_schema_history WHERE module_id='payment' AND success")" = 13
 test "$(sql -c "SELECT 'finance_consumption_accounts'::regclass::oid,'finance_consumption_transactions'::regclass::oid,'finance_refunds'::regclass::oid")" = "$identity"
 test "$(sql -c "SELECT balance,reserved_balance,amount,balance_after FROM finance_consumption_accounts JOIN finance_consumption_transactions USING(user_id) WHERE ref='upgrade-check'")" = '50000|1418|50000|50000'

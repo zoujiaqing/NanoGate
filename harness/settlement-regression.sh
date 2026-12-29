@@ -28,7 +28,7 @@ q "INSERT INTO gateway_channels(name,type,base_url,groups,models,cost_discount,c
 
 echo "[S98] 用量缺失、零用量、人工结算、释放和并发幂等"
 seed97=$(q "SELECT id FROM gateway_tokens WHERE key_hash='$TOKEN_HASH'")
-q "DELETE FROM gateway_usage_logs; DELETE FROM finance_consumption_transactions; DELETE FROM gateway_settlements;
+q "DELETE FROM gateway_meter_decisions; DELETE FROM gateway_meter_evidence; DELETE FROM gateway_usage_logs; DELETE FROM finance_consumption_transactions; DELETE FROM gateway_settlements;
    UPDATE gateway_tokens SET quota_used=0 WHERE id=$seed97;
    UPDATE finance_consumption_accounts SET balance=100000000 WHERE user_id=1;" >/dev/null
 [ "$(relay97 m-empty)" = 200 ] && [ "$(relay97 m-zero)" = 200 ] &&
@@ -144,3 +144,22 @@ tick100
   [ "$(q "SELECT count(*) FROM finance_consumption_transactions")" = 0 ] &&
   [ "$(q "SELECT count(*) FROM gateway_usage_logs")" = 0 ] &&
   pass "超时只释放一次，未到期和有计量或金额的订单保留，禁止事后扣款" || fail "到期释放或终态保护异常"
+
+echo "[V041] 追加裁决、成本隔离、重复异常及终态保护"
+seed_reset
+q "INSERT INTO gateway_settlements(settlement_id,user_id,token_id,channel_id,request_model,endpoint,status,outcome,charged,cost,reserved_amount,created_at,updated_at)
+SELECT 'v041-'||i,1,$seed97,88,'m-x','/v1/chat/completions','FINALIZED','partial',0,0,1000,(extract(epoch FROM now())*1000)::bigint,0 FROM generate_series(1,4) i;
+UPDATE gateway_settlements SET charged=2,cost=4,outcome='ok' WHERE settlement_id='v041-4';" >/dev/null
+meter41="$U/admin/gateway/settlement/metering"
+report41() { curl -fsS --max-time 10 -H "Authorization: Bearer $GJWT" "$meter41?filter=$1&before=0&orderId=0"; }
+decide41() { curl -sS --max-time 10 -o /dev/null -w "%{http_code}" -X POST "$meter41/decision" -H "Authorization: Bearer $GJWT" -H "$CT" -d "{\"sid\":\"v041-$1\",\"decision\":\"$2\",\"reason\":\"fixture\",\"amount\":$3}"; }
+before41=$(holds101)
+report41 pending | python3 -c 'import json,sys;r=json.load(sys.stdin);r=r.get("data",r);assert r["unknown"]==3 and r["margin"]==-2 and r["pending"]==4 and len(r["rows"])==4 and {a["dimension"] for a in r["alerts"]}=={"USER","KEY","CHANNEL"}' &&
+ [ "$(decide41 4 ACK_LOSS null)" = 200 ] && [ "$(decide41 1 ACK_UNKNOWN null)" = 200 ] &&
+ [ "$(decide41 1 ACK_UNKNOWN null)" != 200 ] && [ "$(decide41 1 ESTIMATED 7)" = 200 ] &&
+ [ "$(q "select cost_status,cost from gateway_meter_report where sid='v041-1'")" = 'ESTIMATED|7' ] &&
+ [ "$(decide41 1 RECONCILED 6)" = 200 ] && [ "$(decide41 1 RECONCILED 8)" != 200 ] &&
+ [ "$(q "select cost_status,cost,original_cost from gateway_meter_report where sid='v041-1'")" = 'RECONCILED|6|0' ] &&
+ [ "$(q "select count(*) from gateway_meter_decisions")" = 4 ] &&
+ [ "$(holds101)" = "$before41" ] && [ "$(q 'select count(*) from finance_consumption_transactions')" = 0 ] &&
+ pass "成本裁决独立于 Finance，已核对成本不可覆盖" || fail "V041 成本裁决或异常聚合错误"

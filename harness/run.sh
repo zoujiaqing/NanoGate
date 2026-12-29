@@ -75,7 +75,7 @@ q() { PGOPTIONS="${PGOPTIONS:-} -c netonapi.harness_seed_discounts=on" psql -U "
 rc() { redis-cli -p "$REDIS_PORT" -n "$REDIS_DB" "$@" 2>/dev/null; }
 rksum() { local k v s=0; for k in $(rc --scan --pattern "$1"); do v=$(rc get "$k"); s=$((s + ${v:-0})); done; echo "$s"; }
 rkdel() { local k; for k in $(rc --scan --pattern "$1"); do rc del "$k" >/dev/null; done; }
-seed_reset() { q "TRUNCATE gateway_channels,gateway_channel_keys,gateway_channel_model_costs,gateway_channel_model_discounts,gateway_model_prices,gateway_usage_logs,finance_consumption_transactions,gateway_video_jobs,gateway_media_rates,gateway_settlements RESTART IDENTITY;
+seed_reset() { q "TRUNCATE gateway_meter_decisions,gateway_meter_evidence,gateway_channels,gateway_channel_keys,gateway_channel_model_costs,gateway_channel_model_discounts,gateway_model_prices,gateway_usage_logs,finance_consumption_transactions,gateway_video_jobs,gateway_media_rates,gateway_settlements RESTART IDENTITY;
   UPDATE finance_consumption_accounts SET balance=100000000, reserved_balance=0, version=version WHERE user_id=1;
   UPDATE gateway_tokens SET quota_used=0, quota_reserved=0, quota_budget=NULL WHERE key_hash='$TOKEN_HASH';" >/dev/null; }
 
@@ -297,6 +297,10 @@ n=$(curl -sN --max-time 15 -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" 
 # 这条请求的结算在响应结束后才异步落账；不等它，S3 的 seed_reset 会把它的扣款留给下一个场景的余额断言（偶发 +1500）
 wait_rows "SELECT COUNT(*) FROM gateway_usage_logs WHERE request_model='m-fo'" 1 >/dev/null
 
+hidden41=$(curl -fsSN --max-time 15 -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-fo","stream":true,"stream_options":{"include_usage":false},"messages":[]}')
+linked41=$(wait_rows "SELECT count(*) FROM gateway_meter_evidence e JOIN gateway_usage_logs l ON l.id=e.log_id JOIN gateway_settlements s ON s.settlement_id=e.sid WHERE e.usage_received AND e.terminal_received AND e.upstream_bytes>e.downstream_bytes AND l.charged=s.charged AND s.charged>0" 1 50)
+[[ "$hidden41" == *'[DONE]'* && "$hidden41" != *'"usage"'* && "$linked41" == 1 ]] && pass "隐藏 usage 仍采集并关联结算" || fail "V041 流式计量或可见性异常"
+
 # ══ S3 非零断连真实扣款 + producer 无残留 ══
 echo "[S3] 非零断连计费 + producer 无残留"
 seed_reset; fake bigstream 9960; sleep 1
@@ -491,7 +495,7 @@ q "INSERT INTO gateway_channels (name,type,base_url,groups,models,priority,weigh
 # 模拟「usage 已落库但 finalize 未完成」：把已 FINALIZED 的记录退回 FINALIZE_PENDING 并撤销其账务效果
 curl -s --max-time 15 -o /dev/null -X POST "$U/v1/chat/completions" -H "$AUTH" -H "$CT" -d '{"model":"m-wk","messages":[]}'; sleep 1
 sid=$(q "SELECT settlement_id FROM gateway_settlements ORDER BY id DESC LIMIT 1")
-q "DELETE FROM gateway_usage_logs; DELETE FROM finance_consumption_transactions;
+q "DELETE FROM gateway_meter_decisions; DELETE FROM gateway_meter_evidence; DELETE FROM gateway_usage_logs; DELETE FROM finance_consumption_transactions;
    UPDATE finance_consumption_accounts SET balance=100000000, reserved_balance=7000 WHERE user_id=1;
    UPDATE gateway_tokens SET quota_used=0, quota_reserved=7000 WHERE key_hash='$TOKEN_HASH';
    UPDATE gateway_settlements SET status='FINALIZE_PENDING', lease_owner=NULL, lease_until=0, next_retry_at=0, attempts=0 WHERE settlement_id='$sid';" >/dev/null
